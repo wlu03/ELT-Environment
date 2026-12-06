@@ -244,6 +244,7 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
         raise ValueError("benchmark reference assets are incomplete")
     store, registered, connections = registered_submission(request, runtime, client, config["schema"])
     if not connections:
+        print(json.dumps({"stage": "el", "status": "no_replayable_connections"}), file=sys.stderr)
         return reward(False, 0.0)
 
     submission = temp / "submission"
@@ -268,6 +269,8 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
                     install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
             tables = compare_marts(store, evaluation, gold, task_id, temp / "marts", timeout=timeout)
             print(json.dumps({"stage": "t", "marts": tables}), file=sys.stderr)
+        elif el:
+            print(json.dumps({"stage": "t", "status": "missing_unique_project"}), file=sys.stderr)
     passed = sum(record["match"] for record in tables.values())
     result = reward(el, passed / total)
     result["metrics"].update(marts_passed=float(passed), marts_total=float(total))

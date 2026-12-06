@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from base64 import b64encode
+from collections import Counter
+from dataclasses import asdict, replace
 from enum import Enum, auto
 import fcntl
+from http.client import HTTPException
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -17,8 +20,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import yaml
@@ -51,7 +55,9 @@ MODELS = {
     "inkling": ("thinkingmachines/Inkling-2-Small", "tml_v0"),
     "nemotron": ("nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
                  "nemotron3_ultra_disable_thinking"),
+    "inkling-mini": ("thinkingmachines/Inkling-2-Mini:peft:65536:free", "tml_v0"),
 }
+DEFAULT_MODELS = ("inkling", "nemotron")
 IMAGE = "elt-swe-duckdb"
 LOCAL_ROOT = LOCAL_AIRBYTE_ROOT
 WORKER = ENVIRONMENT.parent / "elt_agent_eval_run/agentvenv/bin/python"
@@ -76,9 +82,36 @@ class DuckDBGateway(GatewayBridge):
         self.airbyte_directory = airbyte_directory
         self.previous_paths = set(local_root.iterdir())
         self.sync_lock = Lock()
+        self.transport_failed = Event()
+        self.connection_errors = {}
+        self.diagnostics = Counter()
+
+    def _send(self, method, path, headers, body, token):
+        try:
+            result = super()._send(method, path, headers, body, token)
+        except (OSError, HTTPException):
+            self.transport_failed.set()
+            raise
+        if result.status in {502, 503, 504}:
+            self.transport_failed.set()
+        if method == "GET" and path == f"{PREFIX}workspaces/{self.workspace}" and result.status == 200:
+            try:
+                workspace = json.loads(result.body)
+            except ValueError:
+                return result
+            if isinstance(workspace, dict) and workspace.get("dataResidency") == "":
+                workspace["dataResidency"] = "auto"
+                result = replace(result, body=json.dumps(workspace).encode())
+        return result
 
     def forward(self, method, path, headers, body):
-        if method == "POST" and path == PREFIX + "destinations":
+        location = urlsplit(path)
+        if not location.netloc and location.path.startswith(PREFIX):
+            suffix = location.path.removeprefix(PREFIX).strip("/")
+            path = location._replace(path=PREFIX + suffix).geturl()
+        resource = urlsplit(path).path.removeprefix(PREFIX)
+        if (not location.netloc and location.path.startswith(PREFIX) and method == "POST"
+                and resource in {"destinations", "sources", "jobs", "connections"}):
             try:
                 payload = json.loads(body)
             except ValueError:
@@ -86,24 +119,81 @@ class DuckDBGateway(GatewayBridge):
             authorization = next(
                 (value for name, value in headers.items() if name.lower() == "authorization"), None,
             )
-            if (
-                self.authorized(authorization) and isinstance(payload, dict)
-                and self._in_destination_scope(payload)
-                and isinstance(payload.get("configuration"), dict)
-                and payload["configuration"].get("destination_path") == "/duckdb/warehouse.duckdb"
-            ):
-                message = (
-                    "Airbyte runs in a different container. Set configuration.destination_path "
-                    "to duckdb.config.destination_path from /workspace/config.yaml. "
-                    "Use /duckdb/warehouse.duckdb for solver and dbt reads."
-                )
-                return ForwardResult(
-                    403, "Forbidden", (("Content-Type", "application/json"),),
-                    json.dumps({"message": message}).encode(),
-                )
-        if method == "POST" and urlsplit(path).path == PREFIX + "jobs":
-            with self.sync_lock:
-                return super().forward(method, path, headers, body)
+            if isinstance(payload, dict) and self.authorized(authorization):
+                if resource == "jobs":
+                    with self.sync_lock:
+                        return self._submit_sync(method, path, headers, body, payload)
+                result = super().forward(method, path, headers, body)
+                return self._record_submission(resource, payload, result)
+        return super().forward(method, path, headers, body)
+
+    def _record_submission(self, resource, payload, result):
+        with self.lock:
+            if resource == "connections" and isinstance(payload.get("sourceId"), str):
+                source = payload["sourceId"]
+                if result.status == 500:
+                    detail = result.body[:16384].lower()
+                    category = "connector_discovery" if b"discover" in detail or b"connector" in detail else "server_error"
+                    self.diagnostics[f"connection_{category}"] += 1
+                    self.connection_errors[source] = category
+                elif result.status in {200, 201, 202}:
+                    self.connection_errors.pop(source, None)
+            if result.status != 403 or payload.get("workspaceId") != self.workspace:
+                return result
+            if resource in {"sources", "destinations"}:
+                definitions = self.definitions[resource]
+                definition = payload.get("definitionId")
+                if not isinstance(definition, str) or definition not in definitions:
+                    return self._feedback(
+                        "definition_not_assigned",
+                        "Set definition_id to the assigned connector ID in /workspace/config.yaml.",
+                    )
+                config = payload.get("configuration")
+                if resource == "sources" and not self._source_configuration_valid(config):
+                    return self._feedback(
+                        "source_config_outside_scope",
+                        "Use the exact source endpoint and configuration from /workspace/config.yaml.",
+                    )
+                if resource == "destinations":
+                    return self._feedback(
+                        "destination_config_outside_scope",
+                        "Set the destination path to duckdb.config.destination_path and the schema to "
+                        "duckdb.config.schema from /workspace/config.yaml. "
+                        "Use /duckdb/warehouse.duckdb for solver and dbt reads.",
+                    )
+            return result
+
+    def _feedback(self, reason, message, status=403):
+        self.diagnostics[reason] += 1
+        return ForwardResult(status, "Forbidden" if status == 403 else "Conflict",
+                             (("Content-Type", "application/json"),),
+                             json.dumps({"message": message}).encode())
+
+    def _submit_sync(self, method, path, headers, body, payload):
+        with self.lock:
+            allowed = not urlsplit(path).query and super()._allowed("POST", ["jobs"], {}, payload)
+            last = next(reversed(self.job_connections), None)
+        if allowed and last is not None:
+            response = self._send("GET", f"{PREFIX}jobs/{last}", {"Authorization": self.shared}, b"", None)
+            if response.status != 200:
+                self.transport_failed.set()
+                return ForwardResult(502, "Bad Gateway", (("Content-Type", "application/json"),),
+                                     b'{"message":"Could not verify the active Airbyte sync status"}')
+            try:
+                job = json.loads(response.body)
+                status = job.get("data", job.get("job", job))["status"]
+            except (KeyError, TypeError, ValueError, AttributeError):
+                self.transport_failed.set()
+                return ForwardResult(502, "Bad Gateway", (("Content-Type", "application/json"),),
+                                     b'{"message":"Airbyte returned invalid sync status"}')
+            if status not in AIRBYTE_TERMINAL_JOB_STATUSES:
+                with self.lock:
+                    return self._feedback(
+                        "sync_already_running",
+                        "Wait for the current Airbyte sync to reach a terminal state before starting another "
+                        "sync or opening DuckDB.",
+                        status=409,
+                    )
         return super().forward(method, path, headers, body)
 
     def _in_destination_scope(self, payload):
@@ -130,16 +220,6 @@ class DuckDBGateway(GatewayBridge):
                     active[0], self.airbyte_directory,
                 )
             )
-        if method == "POST" and parts == ["jobs"] and self.job_connections:
-            headers = {"Authorization": self.shared}
-            last = next(reversed(self.job_connections))
-            response = self._send("GET", f"{PREFIX}jobs/{last}", headers, b"", None)
-            if response.status != 200:
-                return False
-            job = json.loads(response.body)
-            status = job.get("data", job.get("job", job)).get("status")
-            if status not in AIRBYTE_TERMINAL_JOB_STATUSES:
-                return False
         return super()._allowed(method, parts, query, body)
 
 
@@ -154,14 +234,14 @@ def write(path, data):
     temporary.replace(path)
 
 
-def inkling_tokenizer_ready():
+def inkling_tokenizer_ready(model):
     check = subprocess.run([
         str(COORDINATOR), "-c",
         "import sys; "
         "from tinker_cookbook.tokenizer_utils import get_tokenizer; "
         "tok = get_tokenizer(sys.argv[1]); "
         "sys.exit(type(getattr(tok, 'tml_tokenizer', None)).__name__ != 'H200kBaseChatTokenizer')",
-        MODELS["inkling"][0],
+        model,
     ], timeout=45)
     return check.returncode == 0
 
@@ -175,6 +255,20 @@ def register_duckdb(api, workspace, *, image_tag="0.6.0-state-alias"):
             "documentationUrl": "https://docs.airbyte.com/integrations/destinations/duckdb",
         },
     })["destinationDefinitionId"]
+
+
+def verify_airbyte_gateway(server, scoped, workspace):
+    credentials = b64encode(f"{scoped.username}:{scoped.password}".encode()).decode()
+    request = Request(
+        f"http://127.0.0.1:{server.server_port}{PREFIX}workspaces/{workspace}",
+        headers={"Authorization": f"Basic {credentials}"},
+    )
+    try:
+        with urlopen(request, timeout=15) as response:
+            if response.status != 200:
+                raise AirbyteError(f"Scoped Airbyte gateway returned HTTP {response.status}")
+    except OSError as error:
+        raise AirbyteError("Scoped Airbyte gateway is unavailable") from error
 
 
 def run_probe(*, release, inputs, output, network, port, runtime, label="inkling",
@@ -203,6 +297,51 @@ def run_probe(*, release, inputs, output, network, port, runtime, label="inkling
     return read(output / "summary.json")
 
 
+def discard_gateway_failure(output, task, result, gateway):
+    if result["groups_discarded"] or result["el_pass_rate"] == 1.0:
+        return result
+    if gateway.transport_failed.is_set():
+        reason = "airbyte_gateway_transport_failure"
+    elif gateway.connection_errors:
+        reason = "airbyte_connection_creation_unattributed"
+    else:
+        return result
+    unscored = {
+        "model": result["model"], "rollouts": 0, "groups_discarded": 1,
+        "per_task": {task: reason}, "discard_reasons_by_task": {task: [reason]},
+    }
+    write(output / "summary.json", unscored)
+    return unscored
+
+
+def save_gateway_requests(output, gateway, client=None):
+    with gateway.lock:
+        requests = dict(gateway.requests)
+        diagnostics = {"events": dict(gateway.diagnostics),
+                       "unresolved_connection_errors": dict(Counter(gateway.connection_errors.values()))}
+        job_ids = list(gateway.job_connections)
+    if client is not None:
+        jobs = {}
+        for job_id in job_ids:
+            try:
+                job = client.request("GET", f"jobs/{job_id}")
+            except (AirbyteError, TimeoutError):
+                jobs[job_id] = {"status": "unavailable"}
+                continue
+            if isinstance(job, dict):
+                job = job.get("data", job.get("job", job))
+            if isinstance(job, dict):
+                jobs[job_id] = {key: job[key] for key in ("status", "startTime", "lastUpdatedAt",
+                                                         "duration", "rowsSynced", "bytesSynced")
+                                if key in job and type(job[key]) in {str, int, float}}
+        diagnostics["development_jobs"] = jobs
+    try:
+        write(output / "gateway_requests.json", requests)
+        write(output / "gateway_diagnostics.json", diagnostics)
+    except OSError:
+        print("Could not retain the scoped Airbyte request counts", flush=True)
+
+
 def runtime_smoke(network, control_port, stage):
     """Check the isolated solver, provider mirror, and scoped gateway without inference."""
     container = "elt-duckdb-smoke-" + uuid4().hex[:12]
@@ -212,7 +351,9 @@ def runtime_smoke(network, control_port, stage):
             ["--network", network, "-v", f"{stage}:/workspace"],
         )
         script = """
-import base64, json, urllib.request, yaml
+import base64, json, subprocess, urllib.request, yaml
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 config = yaml.safe_load(open('/workspace/config.yaml'))
 c = config['Airbyte']['config']
@@ -227,8 +368,13 @@ def request(path, payload=None):
             return reply.status, json.load(reply)
     except HTTPError as exc:
         return exc.code, json.load(exc)
-assert request('workspaces/' + c['workspace_id'])[0] == 200
+status, workspace = request('workspaces/' + c['workspace_id'])
+assert status == 200 and workspace.get('dataResidency') in {'auto', 'us', 'eu'}
+assert request('/workspaces/' + c['workspace_id'])[0] == 200
 assert request('workspaces')[0] == 403
+assert request('/workspaces/outside-this-task')[0] == 403
+status, error = request('sources', {'workspaceId': c['workspace_id'], 'configuration': {}})
+assert status == 403 and 'assigned connector ID' in error['message']
 body = {
     'workspaceId': c['workspace_id'],
     'definitionId': config['duckdb']['config']['definition_id'],
@@ -238,16 +384,25 @@ status, error = request('destinations', body)
 assert status == 403 and 'duckdb.config.destination_path' in error['message'], (status, error)
 status, error = request('destinations', {**body, 'workspaceId': 'outside-this-task'})
 assert status == 403 and 'duckdb.config.destination_path' not in error['message'], (status, error)
+with TemporaryDirectory(prefix='elt-terraform-smoke-') as directory:
+    Path(directory, 'main.tf.json').write_text(json.dumps({
+        'terraform': {'required_providers': {
+            'airbyte': {'source': 'airbytehq/airbyte', 'version': '0.6.5'},
+        }},
+        'provider': {'airbyte': {key: c[key] for key in ('server_url', 'username', 'password')}},
+        'data': {'airbyte_workspace': {'scoped': {'workspace_id': c['workspace_id']}}},
+        'output': {'residency': {'value': '${data.airbyte_workspace.scoped.data_residency}'}},
+    }))
+    subprocess.run(['terraform', 'init', '-input=false'], cwd=directory, check=True, timeout=35)
+    subprocess.run(['terraform', 'plan', '-input=false'], cwd=directory, check=True, timeout=25)
 """
-        for cmd in (["python", "-c", script],
-                    ["terraform", "-chdir=/workspace/elt", "init", "-input=false"]):
-            subprocess.run(["docker", "exec", container, *cmd],
-                           check=True, timeout=45, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "exec", container, "python", "-c", script],
+                       check=True, timeout=70, stdout=subprocess.DEVNULL)
     finally:
         subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=20)
 
 
-def run_attempt(args, record, label, api, credentials_file, airbyte_url):
+def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, execute=None):
     task = record["task_id"]
     answer = Path(record["private"]) / "answer_key"
     public = Path(record["public"])
@@ -300,6 +455,7 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url):
                                     local_root=local_root, airbyte_directory=airbyte_directory)
             server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gateway))
             Thread(target=server.serve_forever, daemon=True).start()
+            verify_airbyte_gateway(server, scoped, workspace)
             source.start()
             source.seed()
             port = start_desktop_relay(relay, "elt-solver", server.server_port, "disabled.invalid",
@@ -325,9 +481,11 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url):
                 runtime_smoke(solver_network, port, stage)
                 return AttemptResult.SCORED
             probe_started = True
-            result = run_probe(release=release, inputs=inputs, output=output, network=solver_network,
-                               port=port, runtime=runtime, label=label, local_root=local_root,
-                               agent_feedback=args.agent_feedback)
+            result = (execute or run_probe)(
+                release=release, inputs=inputs, output=output, network=solver_network, port=port,
+                runtime=runtime, label=label, local_root=local_root, agent_feedback=args.agent_feedback,
+            )
+            result = discard_gateway_failure(output, task, result, gateway)
             if result["groups_discarded"]:
                 print(f"{label} {task} unscored: {result['per_task'][task]}", flush=True)
                 reasons = result.get("discard_reasons_by_task", {}).get(task, [])
@@ -353,6 +511,7 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url):
                     server.shutdown()
                     server.server_close()
                 if gateway:
+                    save_gateway_requests(output, gateway)
                     try:
                         settle_jobs(api, sorted(set(gateway.job_connections.values())), timeout=180, cancel=True)
                     except AirbyteError as error:
@@ -417,11 +576,13 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.limit <= 50:
         parser.error("--limit must be between 1 and 50")
-    if not args.smoke and not inkling_tokenizer_ready():
-        parser.exit(
-            1, "Inkling 2 Small requires the H200k tokenizer from Tinker Cookbook 0.6.0 or newer. "
-            "See README.md for the Inkling evaluation runtime.\n",
-        )
+    labels = ("smoke",) if args.smoke else (args.model,) if args.model else DEFAULT_MODELS
+    for label in labels:
+        if label == "smoke":
+            continue
+        model, renderer = MODELS[label]
+        if renderer == "tml_v0" and not inkling_tokenizer_ready(model):
+            parser.error(f"{model} requires Cookbook support for the H200k tokenizer.")
     args.output.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.agent_feedback:
         (LOCAL_ROOT / "agent-feedback").mkdir(mode=0o711, exist_ok=True)
@@ -467,9 +628,6 @@ def main():
 
     pending = []
     startup_failures = 0
-    labels = (args.model,) if args.model else tuple(MODELS)
-    if args.smoke:
-        labels = ("smoke",)
     for record in records:
         for label in labels:
             if checkpoint_reached():

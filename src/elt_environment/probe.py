@@ -232,7 +232,10 @@ async def probe(config: ProbeConfig) -> dict:
         "replies": str(out_dir),
     }
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    summary_path = out_dir / "summary.json"
+    pending_summary = summary_path.with_suffix(".tmp")
+    pending_summary.write_text(json.dumps(summary, indent=2))
+    pending_summary.replace(summary_path)
     return summary
 
 

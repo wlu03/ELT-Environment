@@ -409,6 +409,7 @@ class DuckDBTargetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             (root / "config.yaml").write_text("public: true\n")
+            (root / "check_job_status.py").write_text("print('public helper')\n")
             (root / "elt").mkdir()
             baseline = public_snapshot(root)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -416,6 +417,10 @@ class DuckDBTargetTests(unittest.TestCase):
             (root / ".user.yml").write_text("id: example\n")
             (root / "logs").mkdir()
             (root / "logs/dbt.log").write_text("dbt run\n")
+            (root / ".terraform.lock.hcl").write_text("# Terraform provider lock\n")
+            (root / "check_one.py").write_text("print('development check')\n")
+            (root / "poll_job.sh").write_text("echo 'development check'\n")
+            (root / "sync_pg.log").write_text("development sync\n")
             subprocess.run(["bash", str(submit)], cwd=root, check=True, capture_output=True,
                            env={**os.environ, "ROOT": str(root)})
             self.assertTrue((root / "model.patch").is_file())
@@ -427,6 +432,10 @@ class DuckDBTargetTests(unittest.TestCase):
             with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
                 submission_artifact(root, baseline, swe=True, duckdb=True)
             unexpected.unlink()
+            (root / "check_job_status.py").write_text("print('changed helper')\n")
+            with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
+                submission_artifact(root, baseline, swe=True, duckdb=True)
+            (root / "check_job_status.py").write_text("print('public helper')\n")
             (root / "config.yaml").write_text("public: false\n")
             with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
                 submission_artifact(root, baseline, swe=True, duckdb=True)
@@ -459,6 +468,34 @@ class DuckDBTargetTests(unittest.TestCase):
             baseline = public_snapshot(root)
             public_sql.write_text("select 2\n")
             with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
+                submission_artifact(root, baseline, swe=True, duckdb=True)
+
+    def test_dbt_init_scaffold_does_not_hide_written_project(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "config.yaml").write_text("public: true\n")
+            baseline = public_snapshot(root)
+            scaffold = root / "unused_project"
+            example = scaffold / "models/example"
+            example.mkdir(parents=True)
+            (scaffold / "dbt_project.yml").write_text("name: unused_project\n")
+            (example / "my_first_dbt_model.sql").write_text(
+                "{{ config(materialized='table') }}\n"
+                "with source_data as ( select 1 as id union all select null as id )\n"
+                "select * from source_data\n"
+            )
+            (example / "my_second_dbt_model.sql").write_text(
+                "-- Starter model\nselect * from {{ ref('my_first_dbt_model') }}\nwhere id = 1\n"
+            )
+            project = root / "pipeline"
+            project.mkdir()
+            (project / "dbt_project.yml").write_text("name: pipeline\n")
+            (project / "model.sql").write_text("select 2\n")
+            self.assertEqual(set(submission_artifact(root, baseline, swe=True, duckdb=True)), {
+                "elt/pipeline/dbt_project.yml", "elt/pipeline/model.sql",
+            })
+            (example / "my_second_dbt_model.sql").write_text("select 3\n")
+            with self.assertRaises(SubmissionViolation):
                 submission_artifact(root, baseline, swe=True, duckdb=True)
 
     def test_missing_streams_require_complete_airbyte_metadata(self):

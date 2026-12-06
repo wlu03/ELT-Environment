@@ -256,6 +256,29 @@ def collect_artifact(workspace: Path, dbt_project: Path | None = None) -> dict[s
     return files
 
 
+def is_dbt_scaffold(root: Path, files: set[str]) -> bool:
+    examples = {
+        "models/example/my_first_dbt_model.sql": (
+            "{{ config(materialized='table') }} with source_data as ( select 1 as id "
+            "union all select null as id ) select * from source_data"
+        ),
+        "models/example/my_second_dbt_model.sql": "select * from {{ ref('my_first_dbt_model') }} where id = 1",
+    }
+    scaffold_files = {
+        ".gitignore", "README.md", "dbt_project.yml", "analyses/.gitkeep", "macros/.gitkeep",
+        "models/example/schema.yml", "seeds/.gitkeep", "snapshots/.gitkeep", "tests/.gitkeep",
+        *examples,
+    }
+    if not files <= scaffold_files or not examples.keys() <= files:
+        return False
+    for path, expected in examples.items():
+        content = (root / path).read_bytes()
+        sql = re.sub(rb"/\*.*?\*/|--[^\n]*", b"", content, flags=re.DOTALL)
+        if b" ".join(sql.split()) != expected.encode():
+            return False
+    return True
+
+
 def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool):
     snapshot = public_snapshot(workspace)
     added = snapshot.keys() - baseline.keys()
@@ -270,20 +293,31 @@ def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: b
         protected_roots = {Path(path).parts[0] for path in baseline} | {
             "elt", "schemas", "documentation", "logs",
         }
-
+        scratch_suffixes = {".sql", ".log", ".py", ".sh"} if swe else {".sql"}
         allowed.update(
             path for path in added
-            if len(Path(path).parts) == 1 and Path(path).suffix == ".sql"
+            if len(Path(path).parts) == 1 and (
+                Path(path).suffix in scratch_suffixes or (swe and path == ".terraform.lock.hcl")
+            )
         )
         projects = [
             Path(path).parent for path in sorted(added)
             if len(Path(path).parts) == 2 and Path(path).name == "dbt_project.yml"
             and Path(path).parts[0] not in protected_roots
         ]
-        if len(projects) == 1:
-            candidate = projects[0]
+        scaffolds = set()
+        if len(projects) > 1:
+            for candidate in projects:
+                files = {Path(path).relative_to(candidate).as_posix() for path in added
+                         if Path(path).parts[0] == candidate.name}
+                if is_dbt_scaffold(workspace / candidate, files):
+                    scaffolds.add(candidate)
+        candidates = set(projects) - scaffolds
+        if len(candidates) == 1:
+            candidate = candidates.pop()
             project = workspace / candidate
-            allowed.update(path for path in added if Path(path).parts[0] == candidate.name)
+            allowed.update(path for path in added if Path(path).parts[0] in
+                           {root.name for root in scaffolds | {candidate}})
     if {path: digest for path, digest in snapshot.items() if path not in allowed} != baseline:
         raise SubmissionViolation("public input changed")
     return collect_artifact(workspace, project)
@@ -326,7 +360,6 @@ class AgentSession:
             self.duckdb_storage = Path(
                 tempfile.mkdtemp(prefix="elt-duckdb-", dir=duckdb_storage_root(self.config))
             )
-
             self.duckdb_storage.chmod(0o733)
             staged = self.root / "inputs"
             stage_duckdb_input(

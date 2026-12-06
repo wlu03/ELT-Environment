@@ -127,6 +127,58 @@ connections in the task-owned workspace. It stops development, syncs each
 hidden population into a fresh DuckDB file, checks raw row counts, and runs
 dbt without network access. Give this runtime one live rollout at a time.
 
+### Inkling 2 Small on ELT-Bench
+
+`runtime/elt_bench_evaluation.py` runs the 100 tasks in the sibling `ELT-Bench/`
+checkout using SWE-agent and `thinkingmachines/Inkling-2-Small` on Tinker. It
+preserves the checked-out data models and schemas. The grader replays the
+submitted Airbyte connections into a fresh DuckDB file, checks the upstream
+Stage 1 counts, runs dbt, and uses the upstream Stage 2 comparator with the
+v5 Snowflake reference CSVs. The harness reward averages Stage 1 pass and the
+fraction of matching marts. A full solve requires all of the original checks
+to pass on the published source data.
+
+The default assets directory is `.state/elt-bench-100/assets`. It contains
+`data_db.zip` and `data_api.zip` from ELT-Bench's `setup/elt_setup.sh`,
+`gt_snowflake` from [the v5 release on Hugging Face](https://huggingface.co/datasets/tttjjj/elt_bench),
+and `flat_files/<Drive ID>.<format>` for the flat-file URLs in the task configs.
+Use `--assets` for a different asset directory and `--check` to validate the
+full roster before starting Docker. The launcher uses the ELT-taskgen virtual
+environment and the Airbyte and SWE-agent runtime described above.
+For tasks that call for dbt_utils, the launcher provides a local copy of
+[dbt_utils 1.3.0](https://github.com/dbt-labs/dbt-utils/releases/tag/1.3.0) from
+`assets/dbt_utils` at `/workspace/vendor/dbt_utils`. The grader installs
+declared local packages inside the offline replay container.
+
+Build and load the DuckDB destination and PostgreSQL source with bounded batches
+before running ELT-Bench against the local Airbyte control plane.
+
+```bash
+docker build -t local/elt-destination-duckdb:0.6.0-state-alias-bounded-v4 runtime/airbyte-duckdb
+docker save local/elt-destination-duckdb:0.6.0-state-alias-bounded-v4 \
+  | docker exec -i airbyte-abctl-control-plane ctr -n k8s.io images import -
+docker build -t local/elt-source-postgres:3.8.5-bounded-fetch runtime/airbyte-postgres
+docker save local/elt-source-postgres:3.8.5-bounded-fetch \
+  | docker exec -i airbyte-abctl-control-plane ctr -n k8s.io images import -
+```
+
+After `uv sync`, install the Inkling evaluation dependencies into a separate
+directory and add it to `PYTHONPATH` for this run.
+
+```bash
+uv pip install --python .venv/bin/python --target .state/elt-bench-100/tinker --no-deps \
+  tinker==0.38.0 tinker-cookbook==0.6.0 tml-renderers==0.4.2
+
+PYTHONPATH="$PWD/.state/elt-bench-100/tinker" ../ELT-taskgen/.venv/bin/python \
+  runtime/elt_bench_evaluation.py
+```
+
+Pass `--task-id trains` to run one task. Reuse the output directory to skip
+scored tasks. The default output is `.state/elt-bench-100/run`, with results in
+`suite_summary.json` and `inkling/<task_id>/summary.json`.
+To rerun selected tasks while the main queue is active, use a separate
+`--runtime-namespace` and `--output` directory.
+
 ## Grading
 
 The command receives one extra argument: a private JSON request filename:

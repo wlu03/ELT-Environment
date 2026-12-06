@@ -189,12 +189,19 @@ queries and dbt. With Airbyte provider
 schema in its configuration. Set the connection
 namespace to the destination, use the original stream names, and run one sync
 at a time. Wait for each sync to finish before starting the next or opening dbt.
+Use the assigned connector definition_id from config.yaml on every source,
+including typed File resources. For Flat Files, keep the supplied URL, table
+name, and format. The scoped gateway will reject other endpoints or IDs.
+For an S3 source, pass the access key, secret key, and endpoint from config.yaml
+to the connector. These local fixtures still require the configured credentials.
 The connector writes <schema>._airbyte_raw_<stream> with a JSON _airbyte_data
 column. Extract and cast source fields from that JSON in your models or staging
 queries. The loader and dbt share the same file at /duckdb/warehouse.duckdb.
 Keep the dbt project in /workspace/elt or in a new directory directly under
 /workspace. Set profile: elt_environment in dbt_project.yml and pass
 --profiles-dir /workspace to dbt. The installed profile writes to elt_models.
+To create a starter project without interactive profile setup, run
+`dbt init <name> --skip-profile-setup`. Leave one project with your actual models.
 """
         if spec.get("agent_feedback"):
             config["agent"]["templates"]["instance_template"] += """
@@ -271,8 +278,6 @@ then call edit with search, replace, and replace-all.
             write_swe_status(spec, exit_status=result.info.get("exit_status"), runtime_failure=runtime_failure)
 
     run.add_hook(ExitStatusHook())
-
-
     if deployment["type"] == "docker":
         run.env.deployment._get_container_name = lambda: spec["container_name"]
     try:

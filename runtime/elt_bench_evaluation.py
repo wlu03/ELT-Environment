@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import fcntl
 from http.server import ThreadingHTTPServer
@@ -21,14 +22,15 @@ import yaml
 
 from duckdb_evaluation import (
     ENVIRONMENT, IMAGE, LOCAL_ROOT, MODELS, TASKGEN, DuckDBGateway, connect_egress,
-    environment_variables, inkling_tokenizer_ready, read, register_duckdb, run_probe,
-    runtime_smoke, safe_agent_network, start_desktop_relay, write,
+    discard_gateway_failure, environment_variables, inkling_tokenizer_ready, read, register_duckdb, run_probe,
+    runtime_smoke, safe_agent_network, save_gateway_requests, start_desktop_relay, verify_airbyte_gateway, write,
 )
 from elt_bench_sources import check_task, load_task, stage_sources
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import settle_jobs
 from elt_environment.elt_bench_grader import DBT_UTILS_PATH, copy_dbt_utils, mart_queries
 from elt_taskgen.destinations import SOURCE_CONNECTOR_CONTRACTS
+from elt_taskgen.export.eltbench import write_airbyte_task_entrypoints
 from elt_taskgen.runtime import source_server
 from elt_taskgen.runtime.airbyte import AirbyteError, access_token_provider, definition_versions
 from elt_taskgen.runtime.airbyte_gateway import BasicCredential, make_handler
@@ -135,7 +137,7 @@ def prepare_sources(root: Path, release: Path, config: dict, manifest: dict, tas
         services.pop("elt-postgres")
     if "mongodb" in config:
         mongo = services["elt-mongodb"]
-
+        # The fixture shares the Docker VM with Airbyte's replication workers.
         mongo["command"].extend([
             "--wiredTigerCacheSizeGB", "0.75", "--setParameter", "tcmallocReleaseRate=33554432",
         ])
@@ -209,6 +211,7 @@ def stage_task(task, release, inputs, config):
     private = release / "private" / task.name
     public.mkdir(parents=True)
     private.mkdir(parents=True, mode=0o700)
+    write_airbyte_task_entrypoints(public)
     shutil.copyfile(task.original / "data_model.yaml", public / "data_model.yaml")
     shutil.copytree(task.bench / "elt-bench" / "schemas" / task.name, public / "schemas")
     shutil.copytree(task.bench / "documentation", public / "documentation",
@@ -233,9 +236,9 @@ def stage_task(task, release, inputs, config):
 
 
 def run_task(task, database, database_names, api_archive, client, credentials, url, output, smoke,
-             bench_runtime, row_count):
+             bench_runtime, row_count, label):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
-
+    # The largest published fixtures exceed a fixed 25-minute sync budget.
     sync_timeout = max(1500, 600 + row_count // 10_000)
     with tempfile.TemporaryDirectory(prefix="elt-bench100-") as temporary:
         root = Path(temporary)
@@ -249,7 +252,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
         scoped = BasicCredential("airbyte", secrets.token_urlsafe(32))
         relay = source.project + "-relay"
         server = gateway = None
-        workspace = client.create_workspace(f"ELT-Bench Inkling {task.name}")
+        workspace = client.create_workspace(f"ELT-Bench {label} {task.name}")
         try:
             sources = register_sources(client, workspace, config, task.rest, large_load=row_count > 6_000_000)
             definition = register_duckdb(client, workspace, image_tag=DUCKDB_IMAGE_TAG)
@@ -269,6 +272,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             )
             server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gateway))
             Thread(target=server.serve_forever, daemon=True).start()
+            verify_airbyte_gateway(server, scoped, workspace)
             source.start()
             source.seed(SubprocessRunner(timeout=max(900, 300 + row_count // 100_000)))
             port = start_desktop_relay(relay, "elt-solver", server.server_port, "disabled.invalid",
@@ -291,17 +295,19 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             if task.dbt_utils:
                 runtime_config["dbt_utils"] = str(task.dbt_utils)
             write(runtime, runtime_config)
-            return run_probe(release=release, inputs=inputs, output=output, network=network,
-                             port=port, runtime=runtime, local_root=bench_runtime.storage,
-                             grader="elt_environment.elt_bench_grader",
-                             agent_timeout_s=max(7200, sync_timeout + 900),
-                             grader_deadline_s=max(7200, 2 * sync_timeout + 1800))
+            result = run_probe(release=release, inputs=inputs, output=output, network=network,
+                               port=port, runtime=runtime, label=label, local_root=bench_runtime.storage,
+                               grader="elt_environment.elt_bench_grader",
+                               agent_timeout_s=max(7200, sync_timeout + 900),
+                               grader_deadline_s=max(7200, 2 * sync_timeout + 1800))
+            return discard_gateway_failure(output, task.name, result, gateway)
         finally:
             try:
                 if server:
                     server.shutdown()
                     server.server_close()
                 if gateway:
+                    save_gateway_requests(output, gateway, client)
                     connections = [item["connectionId"] for item in client.list_connections(workspace)]
                     settle_jobs(client, connections, timeout=180, cancel=True)
             except (AirbyteError, TimeoutError) as error:
@@ -314,20 +320,35 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                     client.delete_workspace(workspace)
 
 
-def report(output, roster, failures, status):
+def report(output, roster, failures, status, label, lane=None):
+    if lane is None:
+        write_report(output, roster, failures, status, label)
+        return
+    with (output / ".report.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write(output / f"lane-{lane}.json", {"status": status, "unscored": failures})
+        lanes = [read(path) for path in output.glob("lane-*.json")]
+        pending = {task: reason for worker in lanes for task, reason in worker["unscored"].items()}
+        state = "running" if any(worker["status"] == "running" for worker in lanes) else "incomplete"
+        write_report(output, roster, pending, state, label)
+
+
+def write_report(output, roster, failures, status, label):
     scores = {}
     for task in roster:
-        path = output / "inkling" / task / "summary.json"
+        path = output / label / task / "summary.json"
         if path.is_file():
             result = read(path)
             if not result["groups_discarded"]:
                 scores[task] = result["mean_reward"]
+    if len(scores) == len(roster):
+        status = "complete"
     write(output / "suite_summary.json", {
-        "benchmark": "ELT-Bench++", "backend": "duckdb", "model": MODELS["inkling"][0],
+        "benchmark": "ELT-Bench++", "backend": "duckdb", "model": MODELS[label][0],
         "status": status, "task_count": len(roster), "scored": len(scores),
         "full_passes": sum(value == 1.0 for value in scores.values()),
         "mean_reward": sum(scores.values()) / len(scores) if scores else None,
-        "scores": scores, "unscored": failures,
+        "scores": scores, "unscored": {task: reason for task, reason in failures.items() if task not in scores},
     })
 
 
@@ -335,27 +356,41 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", type=Path, default=BENCH)
     parser.add_argument("--assets", type=Path, default=STATE / "assets")
-    parser.add_argument("--output", type=Path, default=STATE / "run")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--model", choices=("inkling", "inkling-mini"), default="inkling")
     parser.add_argument("--runtime-namespace", help="Use a separate Docker and DuckDB namespace.")
+    parser.add_argument("--lane", type=int, choices=(1, 2),
+                        help="Run one half of the roster with isolated storage on shared Airbyte.")
     parser.add_argument("--task-id", action="append", help="Evaluate only the named task(s).")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check", action="store_true", help="Validate assets without Docker or inference.")
     action.add_argument("--smoke", action="store_true", help="Start the selected task runtime without inference.")
     args = parser.parse_args()
+    if args.lane is not None and not args.runtime_namespace:
+        parser.error("--lane requires --runtime-namespace")
+    label = args.model
+    model = MODELS[label][0]
+    if args.output is None:
+        args.output = STATE / ("run" if label == "inkling" else label)
     bench_runtime = BenchmarkRuntime()
     if args.runtime_namespace is not None:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,19}", args.runtime_namespace):
             parser.error("--runtime-namespace must be a short lowercase Docker name")
         name = f"elt-bench-rerun-{args.runtime_namespace}"
+        if args.lane is not None:
+            name += f"-{args.lane}"
         bench_runtime = BenchmarkRuntime(name, name)
     bench, assets, output = (value.resolve() for value in (args.bench, args.assets, args.output))
     counts = read(bench / "evaluation" / "table.json")
     roster = sorted(path.parent.name for path in (bench / "elt-bench" / "snowflake").glob("*/config.yaml"))
     if len(roster) != 100 or set(roster) != counts.keys():
         parser.error("The ELT-Bench checkout must contain the 100 upstream tasks and count entries.")
-    selected = args.task_id or (["amplitude"] if args.smoke else roster)
-    if set(selected) - set(roster):
-        parser.error("Unknown upstream ELT-Bench task ID.")
+    ordered = sorted(roster, key=lambda name: (sum(counts[name].values()), name))
+    lane_tasks = ordered if args.lane is None else ordered[args.lane - 1::2]
+    default_tasks = (["amplitude"] if args.lane is None else lane_tasks[:1]) if args.smoke else lane_tasks
+    selected = args.task_id or default_tasks
+    if set(selected) - set(lane_tasks):
+        parser.error("Each selected task must belong to this ELT-Bench roster or lane.")
     tasks = sorted(set(selected), key=lambda name: (sum(counts[name].values()), name))
     rest = yaml.safe_load((bench / "setup" / "elt_snowflake.yaml").read_text())
     with ZipFile(assets / "data_db.zip") as database, ZipFile(assets / "data_api.zip") as api_archive:
@@ -367,8 +402,8 @@ def main():
         print(f"Validated upstream assets for {len(tasks)} of {len(roster)} tasks", flush=True)
         if args.check:
             return
-        if not args.smoke and not inkling_tokenizer_ready():
-            parser.error("Install the Inkling Tinker runtime described in README.md.")
+        if not args.smoke and not inkling_tokenizer_ready(model):
+            parser.error(f"{model} requires Cookbook support for the H200k tokenizer.")
         url = environment_variables()["AIRBYTE_HARNESS_URL"]
         credentials = TASKGEN / "secrets/airbyte-base.json"
         creds = read(credentials)
@@ -378,23 +413,29 @@ def main():
         bench_runtime.storage.mkdir(mode=0o711, exist_ok=True)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
         failures = {}
-        with (bench_runtime.storage / "runtime.lock").open("a") as lock:
+        suite_lock_mode = fcntl.LOCK_SH if args.lane is not None else fcntl.LOCK_EX
+        lane_lock_name = ".serial.lock" if args.lane is None else f".lane-{args.lane}.lock"
+        with ((output / ".evaluation.lock").open("a") as suite_lock,
+              (output / lane_lock_name).open("a") as lane_lock,
+              (bench_runtime.storage / "runtime.lock").open("a") as lock):
+            fcntl.flock(suite_lock, suite_lock_mode | fcntl.LOCK_NB)
+            fcntl.flock(lane_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not args.smoke:
-                report(output, roster, failures, "running")
+                report(output, roster, failures, "running", label, args.lane)
             for task in tasks:
-                dest = output / ("smoke" if args.smoke else "inkling") / task.name
+                dest = output / ("smoke" if args.smoke else label) / task.name
                 summary = dest / "summary.json"
                 if summary.is_file() and not read(summary)["groups_discarded"]:
                     print(f"{task.name}: reusing saved score", flush=True)
                     continue
-                print(f"Starting Inkling 2 Small on ELT-Bench task {task.name}", flush=True)
+                print(f"Starting {model} on ELT-Bench task {task.name}", flush=True)
                 for attempt in range(2 if not args.smoke else 1):
                     try:
-                        with airbyte_lease("airbyte-attempt.lock"):
+                        with (nullcontext() if args.lane is not None else airbyte_lease("airbyte-attempt.lock")):
                             result = run_task(task, database, database_names, api_archive, client,
                                               credentials, url, dest, args.smoke, bench_runtime,
-                                              sum(counts[task.name].values()))
+                                              sum(counts[task.name].values()), label)
                         if result is None or not result["groups_discarded"]:
                             failures.pop(task.name, None)
                             print(f"{task.name}: " + ("smoke passed" if result is None else
@@ -405,10 +446,10 @@ def main():
                         failures[task.name] = f"{type(error).__name__}: {error}"
                     print(f"{task.name}: attempt {attempt + 1} unscored: {failures[task.name]}", flush=True)
                 if not args.smoke:
-                    report(output, roster, failures, "running")
+                    report(output, roster, failures, "running", label, args.lane)
             if not args.smoke:
-                complete = not failures and len(tasks) == len(roster)
-                report(output, roster, failures, "complete" if complete else "incomplete")
+                complete = not failures and len(tasks) == len(lane_tasks)
+                report(output, roster, failures, "complete" if complete else "incomplete", label, args.lane)
         if failures:
             raise SystemExit(f"{len(failures)} selected tasks remain unscored")
 

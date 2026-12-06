@@ -24,6 +24,7 @@ from elt_taskgen.runtime.airbyte import (
     access_token_provider,
 )
 from elt_taskgen.runtime.process_compliance import workspace_connection_streams
+from elt_taskgen.runtime.process import ProcessFailure
 from elt_taskgen.runtime.source_environment import SourceEnvironment, _compose_document, _safe_project
 from elt_taskgen.verification.upstream_eval import compare_mart
 
@@ -32,6 +33,7 @@ from elt_environment.duckdb_target import duckdb_config, duckdb_destination_path
 from elt_environment.tasks import read_task
 
 HIDDEN = ("primary", "resampled", "counterfactual", "stress")
+AIRBYTE_SYNC_TIMEOUT_S = 900
 DBT_IMAGE = "elt-swe-duckdb"
 DBT_RUNTIME_ERROR = re.compile(
     r"could not set lock on file|conflicting lock is held|no space left on device|"
@@ -491,6 +493,7 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
             raise ValueError("hidden replay assets are incomplete")
     storage, registered, connections = registered_submission(request, runtime, client, schema)
     if not connections:
+        print(json.dumps({"stage": "el", "status": "no_replayable_connections"}), file=sys.stderr)
         return reward(False, 0.0)
 
     required = {table.name for table in ir.tables}
@@ -524,11 +527,21 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
                 server_script=Path(source_server.__file__), network=hidden.network,
             )))
             try:
-                hidden.start()
+                try:
+                    hidden.start()
+                except ProcessFailure:
+                    print(json.dumps({"stage": "el", "population": population,
+                                      "status": "retrying_hidden_source_start"}), file=sys.stderr)
+                    try:
+                        hidden.start()
+                    except ProcessFailure:
+                        return {"label_valid": False, "reason_code": "hidden_source_start_failed"}
                 hidden.seed()
                 try:
                     for connection in connections:
-                        client.trigger_and_wait_receipt([connection], poll_interval=5, timeout=480)
+                        client.trigger_and_wait_receipt(
+                            [connection], poll_interval=5, timeout=AIRBYTE_SYNC_TIMEOUT_S,
+                        )
                 except AirbyteSyncFailure as error:
                     if invalid_s3_stream(client, error, hidden):
                         result = reward(False, 0.0)
