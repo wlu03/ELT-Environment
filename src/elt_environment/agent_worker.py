@@ -10,9 +10,11 @@ import asyncio
 import importlib.util
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
+import time
 import types
 import urllib.request
 from pathlib import Path
@@ -24,6 +26,61 @@ FOLDERS = {
     "claude": "claude_agent",
     "openhands": "openhands",
 }
+
+SWE_STARTUP_FAILURES = frozenset({
+    "swe_rex_docker_start_failed",
+    "swe_rex_container_unavailable",
+    "swe_rex_relay_unavailable",
+})
+SWE_SHELL_RECOVERY_FAILED = "swe_shell_recovery_failed"
+SWE_TOOL_STATE_FAILED = "swe_tool_state_failed"
+SWE_RUNTIME_FAILURES = frozenset({SWE_SHELL_RECOVERY_FAILED, SWE_TOOL_STATE_FAILED})
+
+
+class SWEStartupError(RuntimeError):
+    pass
+
+
+def write_swe_status(spec: dict, **status) -> None:
+    target = Path(spec["result_file"])
+    temporary = target.with_suffix(".tmp")
+    temporary.touch(mode=0o600)
+    temporary.write_text(json.dumps(status))
+    temporary.replace(target)
+
+
+def recover_swe_shell(interrupt, communicate) -> None:
+    """Wait for the interrupted shell to acknowledge a fresh command."""
+    interrupt()
+    for _ in range(2):
+        marker = secrets.token_hex(16)
+        output = communicate(
+            f"printf '\\n%s%s\\n' '{marker[:16]}' '{marker[16:]}'", timeout=5, check="warn",
+        )
+        if marker in output.splitlines():
+            return
+    raise RuntimeError(SWE_SHELL_RECOVERY_FAILED)
+
+
+def read_swe_tool_state(state_command: str, communicate) -> dict:
+    """Read a JSON state record even when a background job writes to the terminal."""
+    for _ in range(2):
+        marker = secrets.token_hex(16)
+        output = communicate(
+            "printf '\\n%s%s%s%s%s\\n' "
+            f"'SWE_STATE_BEGIN' '{marker}' \"$({state_command})\" 'SWE_STATE_END' '{marker}'",
+            check="warn",
+        )
+        _, start, rest = output.partition("SWE_STATE_BEGIN" + marker)
+        payload, end, _ = rest.partition("SWE_STATE_END" + marker)
+        if start and end:
+            try:
+                state = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(state, dict):
+                return state
+    raise RuntimeError(SWE_TOOL_STATE_FAILED)
 
 
 def load(path: Path):
@@ -108,13 +165,58 @@ def run_swe(spec: dict, root: Path):
     sys.path.insert(0, str(root / "SWE-agent"))
     upstream = load(root / "SWE-agent/run_elt.py")
     from common import prepare_destination
+    from sweagent.run.hooks.abstract import RunHook
     from sweagent.run.run_single import RunSingle, RunSingleConfig
 
-    prepare_destination(spec["destination"], Path(spec["inputs_root"]) / spec["task_id"])
-    upstream.copy_task_input(Path(spec["inputs_root"]) / spec["task_id"], Path(spec["workspace"]))
+    inputs = Path(spec["inputs_root"]) / spec["task_id"]
+    duckdb = spec["destination"] == "duckdb"
+    if not duckdb:
+        prepare_destination(spec["destination"], inputs)
+    upstream.copy_task_input(inputs, Path(spec["workspace"]))
     config_path = Path(spec["attempt_root"]) / "swe.yaml"
     upstream.write_destination_config(spec["destination"], config_path)
     config = yaml.safe_load(config_path.read_text())
+    docker_args = ["--network", spec["network"], "-v", spec["workspace"] + ":/workspace"]
+    if duckdb:
+        docker_args.extend(["-v", spec["duckdb_storage"] + ":/duckdb"])
+        config["agent"]["templates"]["instance_template"] += """
+
+For this DuckDB task, use duckdb.config from /workspace/config.yaml for the Airbyte
+destination definition UUID, destination_path, and schema. Airbyte writes to
+the /local/... path from config.yaml. Use /duckdb/warehouse.duckdb for solver
+queries and dbt. With Airbyte provider
+0.6.5, use airbyte_destination_custom and JSON-encode the destination_path and
+schema in its configuration. Set the connection
+namespace to the destination, use the original stream names, and run one sync
+at a time. Wait for each sync to finish before starting the next or opening dbt.
+Use the assigned connector definition_id from config.yaml on every source,
+including typed File resources. For Flat Files, keep the supplied URL, table
+name, and format. The scoped gateway will reject other endpoints or IDs.
+For an S3 source, pass the access key, secret key, and endpoint from config.yaml
+to the connector. These local fixtures still require the configured credentials.
+The connector writes <schema>._airbyte_raw_<stream> with a JSON _airbyte_data
+column. Extract and cast source fields from that JSON in your models or staging
+queries. The loader and dbt share the same file at /duckdb/warehouse.duckdb.
+Keep the dbt project in /workspace/elt or in a new directory directly under
+/workspace. Set profile: elt_environment in dbt_project.yml and pass
+--profiles-dir /workspace to dbt. The installed profile writes to elt_models.
+To create a starter project without interactive profile setup, run
+`dbt init <name> --skip-profile-setup`. Leave one project with your actual models.
+"""
+        if spec.get("agent_feedback"):
+            config["agent"]["templates"]["instance_template"] += """
+After applying Terraform, run python /workspace/check_streams.py to check whether
+all streams listed in config.yaml are present in the applied connections.
+"""
+    if spec.get("agent_feedback"):
+        from sweagent.tools.parsing import FunctionCallingParser
+
+        parser = config["agent"]["tools"]["parse_function"]
+        parser["error_message"] = parser.get("error_message", FunctionCallingParser().error_message) + """
+Send one tool call per turn, using only its advertised arguments.
+The bash tool takes command only. To edit a file, call open with its path first,
+then call edit with search, replace, and replace-all.
+"""
     config.setdefault("agent", {})["model"] = {
         "name": "openai/gpt-4.1",
         "api_base": spec["host_url"],
@@ -123,13 +225,16 @@ def run_swe(spec: dict, root: Path):
         "total_cost_limit": 0,
         "completion_kwargs": {"max_tokens": spec["max_tokens"]},
     }
+    deployment = {"type": "docker", "image": spec["image"], "docker_args": docker_args}
+    if duckdb and spec.get("duckdb_control_port"):
+        try:
+            deployment = start_private_swe(spec, docker_args)
+        except SWEStartupError as failure:
+            write_swe_status(spec, startup_failure=str(failure))
+            raise
     config["env"] = {
         "repo": {"type": "preexisting", "repo_name": "workspace"},
-        "deployment": {
-            "type": "docker",
-            "image": spec["image"],
-            "docker_args": ["--network", spec["network"], "-v", spec["workspace"] + ":/workspace"],
-        },
+        "deployment": deployment,
     }
     config["problem_statement"] = {"type": "empty", "id": spec["task_id"]}
     config["output_dir"] = str(Path(spec["attempt_root"]) / "swe-results")
@@ -140,13 +245,105 @@ def run_swe(spec: dict, root: Path):
     # The framework owns history, tools, retries and termination. Its shell
     # runs in the same /workspace bind mount used by the other agents.
     run = RunSingle.from_config(RunSingleConfig.model_validate(config))
+    runtime_failure = None
+
+    def record_runtime_failure(reason):
+        nonlocal runtime_failure
+        if runtime_failure is None:
+            runtime_failure = reason
+            write_swe_status(spec, runtime_failure=reason)
+
+    if duckdb:
+        upstream_interrupt = run.env.interrupt_session
+
+        def interrupt_session():
+            try:
+                recover_swe_shell(upstream_interrupt, run.env.communicate)
+            except Exception:
+                record_runtime_failure(SWE_SHELL_RECOVERY_FAILED)
+                raise
+
+        def get_tool_state(state_command, env):
+            try:
+                return read_swe_tool_state(state_command, env.communicate)
+            except Exception:
+                record_runtime_failure(SWE_TOOL_STATE_FAILED)
+                raise
+
+        run.env.interrupt_session = interrupt_session
+        run.agent.tools._get_state = get_tool_state
+
+    class ExitStatusHook(RunHook):
+        def on_instance_completed(self, *, result):
+            write_swe_status(spec, exit_status=result.info.get("exit_status"), runtime_failure=runtime_failure)
+
+    run.add_hook(ExitStatusHook())
     # Resource naming only: let the coordinator reap the exact deployment if
     # this worker is cancelled before the upstream cleanup hook can run.
-    run.env.deployment._get_container_name = lambda: spec["container_name"]
+    if deployment["type"] == "docker":
+        run.env.deployment._get_container_name = lambda: spec["container_name"]
     try:
         run.run()
     finally:
         run.env.close()
+
+
+def start_private_swe(spec: dict, docker_args: list[str]) -> dict:
+    token = secrets.token_urlsafe(32)
+    name = spec["container_name"]
+    command = [
+        "docker", "run", "--rm", "--detach", "--pull=never",
+        "--name", name, "--network-alias", "elt-solver",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256",
+        "--memory=4g", "--cpus=2", "--read-only",
+        "--tmpfs", "/tmp:rw,exec,nosuid,size=512m",
+        "--tmpfs", "/root:rw,exec,nosuid,size=64m",
+        *docker_args, "--entrypoint", "swerex-remote", spec["image"], "--auth-token", token,
+    ]
+    host, port = "http://127.0.0.1", spec["duckdb_control_port"]
+    request = urllib.request.Request(f"{host}:{port}/is_alive", headers={"X-API-Key": token})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for _ in range(2):
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=45)
+        except (OSError, subprocess.TimeoutExpired):
+            raise SWEStartupError("swe_rex_docker_start_failed") from None
+        if result.returncode:
+            raise SWEStartupError("swe_rex_docker_start_failed")
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            try:
+                with opener.open(request, timeout=2) as response:
+                    if response.status == 200:
+                        return {"type": "remote", "host": host, "port": port, "auth_token": token,
+                                "timeout": 30}
+            except OSError:
+                pass
+            time.sleep(0.5)
+        failure = (
+            "swe_rex_relay_unavailable" if local_swe_is_ready(name, token)
+            else "swe_rex_container_unavailable"
+        )
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
+    raise SWEStartupError(failure)
+
+
+def local_swe_is_ready(name: str, token: str) -> bool:
+    script = """
+import sys
+from urllib.request import Request, urlopen
+request = Request("http://127.0.0.1:8000/is_alive", headers={"X-API-Key": sys.stdin.read()})
+with urlopen(request, timeout=2) as response:
+    sys.exit(response.status != 200)
+"""
+    try:
+        result = subprocess.run(
+            ["docker", "exec", "-i", name, "python", "-c", script],
+            input=token.encode(), capture_output=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
 
 
 async def run_sdk(spec: dict, root: Path):

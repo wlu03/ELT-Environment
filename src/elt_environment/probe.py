@@ -60,10 +60,14 @@ class ProbeConfig:
     max_turns: int = 100
     agent_timeout_s: float = 7200
     agent_image: str | None = None
+    duckdb_local_root: str | None = None
+    duckdb_control_port: int | None = None
+    agent_feedback: bool = False
     agent_network: str = "elt-docker_elt_network"
     bridge_bind_host: str = "127.0.0.1"
     bridge_container_host: str = "host.docker.internal"
     grader_command: str = ""
+    grader_deadline_s: float | None = None
     model_name: str = DEFAULT_MODEL
     model_path: str | None = None
     renderer_name: str | None = None
@@ -73,6 +77,7 @@ class ProbeConfig:
     tasks: int = 6
     task_ids: str | None = None
     samples: int = 4
+    max_group_attempts: int = 3
     eval_families: int = 5
     seed: int = 0
     grader_concurrency: int = 8
@@ -101,11 +106,19 @@ def choose_tasks(train: Sequence[TaskRef], count: int, task_ids: str | None) -> 
     return chosen
 
 
+def solver_exit_status(metrics: dict) -> str | None:
+    return next(
+        (key.split("/", 1)[1] for key, value in metrics.items()
+         if key.startswith("solver_exit_status/") and value == 1.0),
+        None,
+    )
+
+
 async def probe(config: ProbeConfig) -> dict:
     """Grade ``samples`` agent attempts per chosen task and summarize rewards."""
 
-    if config.samples < 1:
-        raise ValueError("samples must be at least 1")
+    if min(config.samples, config.max_group_attempts) < 1:
+        raise ValueError("samples and max_group_attempts must be at least 1")
     check_run(config)
     renderer_name = config.renderer_name or default_renderer_name(config.model_name)
     renderer = cached_renderer(config.model_name, renderer_name)
@@ -121,6 +134,7 @@ async def probe(config: ProbeConfig) -> dict:
     grader = GraderConfig(
         attempts_root=STATE_ROOT / "attempts",
         command=tuple(shlex.split(config.grader_command)),
+        grader_deadline_s=config.grader_deadline_s,
     )
     service = tinker.ServiceClient()
     sampling = await service.create_sampling_client_async(
@@ -129,7 +143,7 @@ async def probe(config: ProbeConfig) -> dict:
     policy = TinkerTokenCompleter(
         sampling, max_tokens=config.max_tokens, temperature=config.temperature
     )
-    strategy = RetryWholeGroup(max_attempts=3)
+    strategy = RetryWholeGroup(max_attempts=config.max_group_attempts)
 
     async def one(task) -> dict:
         builder = EltGroupBuilder(
@@ -144,7 +158,8 @@ async def probe(config: ProbeConfig) -> dict:
         try:
             group = await do_group_rollout(builder, policy, strategy=strategy)
         except GroupRetryExhausted as error:
-            return {"task_id": task.task_id, "discarded": str(error)}
+            return {"task_id": task.task_id, "discarded": str(error),
+                    "discard_reasons": list(error.reason_codes)}
         task_dir = out_dir / task.task_id
         task_dir.mkdir(parents=True, exist_ok=True)
         rewards, metrics = [], []
@@ -152,12 +167,19 @@ async def probe(config: ProbeConfig) -> dict:
             last = trajectory.transitions[-1]
             turns = []
             for transition in trajectory.transitions:
-                message, _ = renderer.parse_response(transition.ac.tokens)
+                truncated = bool(transition.metrics.get("output_truncated"))
+                if truncated:
+                    message, termination = None, "length"
+                else:
+                    parsed, termination = renderer.parse_response(transition.ac.tokens)
+                    message = renderer.to_openai_message(parsed)
                 turns.append(
                     {
-                        "message": renderer.to_openai_message(message),
+                        "message": message,
                         "tokens": transition.ac.tokens,
                         "logprobs": transition.ac.logprobs,
+                        "parse_termination": str(termination),
+                        "output_truncated": truncated,
                         "reward": transition.reward,
                     }
                 )
@@ -169,11 +191,12 @@ async def probe(config: ProbeConfig) -> dict:
     results = await asyncio.gather(*(one(task) for task in chosen))
     scored = [r for r in results if "rewards" in r]
     all_metrics = [m for r in scored for m in r["metrics"]]
+    exit_statuses = {r["task_id"]: [solver_exit_status(m) for m in r["metrics"]] for r in scored}
     rollouts = len(all_metrics)
     phases = collections.Counter(
         next(
             (k[len("phase_") :] for k, v in m.items() if k.startswith("phase_") and v == 1.0),
-            "format",
+            "policy" if m.get("policy_violation") else "format",
         )
         for m in all_metrics
     )
@@ -185,18 +208,34 @@ async def probe(config: ProbeConfig) -> dict:
         "rollouts": rollouts,
         "mean_reward": sum(sum(r["rewards"]) for r in scored) / max(1, rollouts),
         "el_pass_rate": sum(m.get("el_pass", 0.0) for m in all_metrics) / max(1, rollouts),
+        "mean_transform_reward": sum(m.get("r_t", 0.0) for m in all_metrics) / max(1, rollouts),
         "full_reward_rate": sum(1 for r in scored for x in r["rewards"] if x == 1.0)
         / max(1, rollouts),
         "format_error_rate": sum(m.get("format_error", 0.0) for m in all_metrics)
         / max(1, rollouts),
+        "output_truncation_rate": sum(m.get("output_truncated", 0.0) for m in all_metrics)
+        / max(1, rollouts),
+        "policy_violation_rate": sum(m.get("policy_violation", 0.0) for m in all_metrics)
+        / max(1, rollouts),
         "first_failed_phase": dict(phases),
         "groups_with_reward_variance": sum(1 for r in scored if len(set(r["rewards"])) > 1),
         "groups_discarded": len(results) - len(scored),
+        "discard_reasons_by_task": {
+            r["task_id"]: r["discard_reasons"] for r in results if "discard_reasons" in r
+        },
+        "solver_exit_status_by_task": exit_statuses,
+        "solver_exit_status_counts": dict(collections.Counter(
+            status for statuses in exit_statuses.values() for status in statuses if status
+        )),
         "per_task": {r["task_id"]: r.get("rewards", r.get("discarded")) for r in results},
+        "metrics_by_task": {r["task_id"]: r["metrics"] for r in scored},
         "replies": str(out_dir),
     }
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    summary_path = out_dir / "summary.json"
+    pending_summary = summary_path.with_suffix(".tmp")
+    pending_summary.write_text(json.dumps(summary, indent=2))
+    pending_summary.replace(summary_path)
     return summary
 
 

@@ -6,8 +6,10 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -22,6 +24,10 @@ from pathlib import Path
 import yaml
 
 from elt_environment.bridge import Bridge
+from elt_environment.agent_worker import SWE_RUNTIME_FAILURES, SWE_STARTUP_FAILURES
+from elt_environment.duckdb_target import stage_duckdb_input, validate_duckdb_workspace
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 AGENTS = ("spider", "swe", "openhands", "codex", "claude")
@@ -50,6 +56,9 @@ class AgentConfig:
     attempts_root: str = str(PROJECT_ROOT / ".state/agent-attempts")
     network: str = "elt-docker_elt_network"
     image: str | None = None
+    duckdb_local_root: str | None = None
+    duckdb_control_port: int | None = None
+    agent_feedback: bool = False
     max_turns: int = 100
     max_tokens: int = 10240
     context_length: int = 65536
@@ -107,12 +116,14 @@ def preflight(config: AgentConfig, tasks=(), *, docker: bool = True):
             f"{config.agent} dependencies are missing from {config.python}; "
             "install that agent's requirements in its worker environment"
         )
+    images = set()
     for task in tasks:
         validate_input(config, task)
+        images.add(agent_image(config, task.destination))
     if docker:
         for args in (
             ["info"],
-            ["image", "inspect", config.image or IMAGES[config.agent]],
+            *(["image", "inspect", image] for image in sorted(images or {agent_image(config)})),
             ["network", "inspect", config.network],
         ):
             result = subprocess.run(["docker", *args], capture_output=True, timeout=30, check=False)
@@ -120,11 +131,28 @@ def preflight(config: AgentConfig, tasks=(), *, docker: bool = True):
                 raise ValueError(f"Docker preflight failed: docker {' '.join(args)}")
 
 
+def agent_image(config: AgentConfig, destination: str | None = None) -> str:
+    return config.image or ("elt-swe-duckdb" if destination == "duckdb" else IMAGES[config.agent])
+
+
+def duckdb_storage_root(config: AgentConfig) -> Path:
+    if not config.duckdb_local_root:
+        raise ValueError("set duckdb_local_root to the host directory mounted as /local by Airbyte")
+    root = Path(config.duckdb_local_root).resolve(strict=True)
+    if not root.is_dir() or ":" in str(root):
+        raise ValueError("duckdb_local_root must be a Docker-mountable directory")
+    return root
+
+
 def validate_input(config: AgentConfig, task):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", task.task_id):
         raise ValueError("task id must be a single safe path component")
     if config.agent == "spider" and task.destination != "snowflake":
         raise ValueError("the original Spider tools support Snowflake only")
+    if task.destination == "duckdb":
+        if config.agent != "swe":
+            raise ValueError("DuckDB development is supported with agent=swe")
+        duckdb_storage_root(config)
     source = Path(config.inputs_root).resolve() / task.task_id
     if source.is_symlink() or not source.is_dir():
         raise ValueError(f"installed input missing: {task.task_id}")
@@ -136,6 +164,8 @@ def validate_input(config: AgentConfig, task):
     values = yaml.safe_load((source / "config.yaml").read_text())
     if task.destination not in values:
         raise ValueError(f"installed input destination mismatch: {task.task_id}")
+    if task.destination == "duckdb":
+        validate_duckdb_workspace(values)
     serialized = json.dumps(values)
     if "<" in serialized and ">" in serialized:
         raise ValueError(f"install runtime credentials before running {task.task_id}")
@@ -181,7 +211,7 @@ def public_snapshot(root: Path) -> dict[str, str]:
     return snapshot
 
 
-def collect_artifact(workspace: Path) -> dict[str, str]:
+def collect_artifact(workspace: Path, dbt_project: Path | None = None) -> dict[str, str]:
     """Collect declarative source, excluding runtime caches and warehouse profiles.
 
     The existing private taskgen grader owns the allowed artifact surface and
@@ -192,28 +222,105 @@ def collect_artifact(workspace: Path) -> dict[str, str]:
         raise SubmissionViolation("artifact root symlink")
     files = {}
     total = 0
-    for parent, directories, names in os.walk(workspace / "elt", followlinks=False):
-        base = Path(parent)
-        for name in list(directories):
-            child = base / name
-            if child.is_symlink():
-                raise SubmissionViolation("artifact directory symlink")
-            if name in {".terraform", "target", "logs", "dbt_packages", "__pycache__"}:
-                directories.remove(name)
-        for name in names:
-            path = base / name
-            if not stat.S_ISREG(path.lstat().st_mode):
-                raise SubmissionViolation("artifact must contain regular files")
-            if name == "profiles.yml" or path.suffix not in {".tf", ".sql", ".yml", ".yaml"}:
-                continue
-            total += path.stat().st_size
-            if total > 4 * 1024 * 1024 or len(files) >= 512:
-                raise SubmissionViolation("artifact size limit")
-            try:
-                files[str(path.relative_to(workspace))] = path.read_text()
-            except UnicodeError as error:
-                raise SubmissionViolation("artifact is not UTF-8") from error
+    roots = [(workspace / "elt", Path("elt"))]
+    if dbt_project is not None:
+        roots.append((dbt_project, Path("elt") / dbt_project.name))
+    for root, destination in roots:
+        for parent, directories, names in os.walk(root, followlinks=False):
+            base = Path(parent)
+            for name in list(directories):
+                child = base / name
+                if child.is_symlink():
+                    raise SubmissionViolation("artifact directory symlink")
+                if name in {".terraform", "target", "logs", "dbt_packages", "__pycache__"}:
+                    directories.remove(name)
+            for name in names:
+                path = base / name
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise SubmissionViolation("artifact must contain regular files")
+                suffixes = {".sql", ".yml", ".yaml"}
+                if root != dbt_project:
+                    suffixes.add(".tf")
+                if name == "profiles.yml" or path.suffix not in suffixes:
+                    continue
+                relative = str(destination / path.relative_to(root))
+                if relative in files:
+                    raise SubmissionViolation("artifact path collision")
+                total += path.stat().st_size
+                if total > 4 * 1024 * 1024 or len(files) >= 512:
+                    raise SubmissionViolation("artifact size limit")
+                try:
+                    files[relative] = path.read_text()
+                except UnicodeError as error:
+                    raise SubmissionViolation("artifact is not UTF-8") from error
     return files
+
+
+def is_dbt_scaffold(root: Path, files: set[str]) -> bool:
+    examples = {
+        "models/example/my_first_dbt_model.sql": (
+            "{{ config(materialized='table') }} with source_data as ( select 1 as id "
+            "union all select null as id ) select * from source_data"
+        ),
+        "models/example/my_second_dbt_model.sql": "select * from {{ ref('my_first_dbt_model') }} where id = 1",
+    }
+    scaffold_files = {
+        ".gitignore", "README.md", "dbt_project.yml", "analyses/.gitkeep", "macros/.gitkeep",
+        "models/example/schema.yml", "seeds/.gitkeep", "snapshots/.gitkeep", "tests/.gitkeep",
+        *examples,
+    }
+    if not files <= scaffold_files or not examples.keys() <= files:
+        return False
+    for path, expected in examples.items():
+        content = (root / path).read_bytes()
+        sql = re.sub(rb"/\*.*?\*/|--[^\n]*", b"", content, flags=re.DOTALL)
+        if b" ".join(sql.split()) != expected.encode():
+            return False
+    return True
+
+
+def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool):
+    snapshot = public_snapshot(workspace)
+    added = snapshot.keys() - baseline.keys()
+    allowed = set()
+    project = None
+    if swe:
+        allowed.update(
+            path for path in added
+            if path in {"model.patch", ".user.yml"} or re.fullmatch(r"logs/dbt\.log(?:\.\d+)?", path)
+        )
+    if duckdb:
+        protected_roots = {Path(path).parts[0] for path in baseline} | {
+            "elt", "schemas", "documentation", "logs",
+        }
+        scratch_suffixes = {".sql", ".log", ".py", ".sh"} if swe else {".sql"}
+        allowed.update(
+            path for path in added
+            if len(Path(path).parts) == 1 and (
+                Path(path).suffix in scratch_suffixes or (swe and path == ".terraform.lock.hcl")
+            )
+        )
+        projects = [
+            Path(path).parent for path in sorted(added)
+            if len(Path(path).parts) == 2 and Path(path).name == "dbt_project.yml"
+            and Path(path).parts[0] not in protected_roots
+        ]
+        scaffolds = set()
+        if len(projects) > 1:
+            for candidate in projects:
+                files = {Path(path).relative_to(candidate).as_posix() for path in added
+                         if Path(path).parts[0] == candidate.name}
+                if is_dbt_scaffold(workspace / candidate, files):
+                    scaffolds.add(candidate)
+        candidates = set(projects) - scaffolds
+        if len(candidates) == 1:
+            candidate = candidates.pop()
+            project = workspace / candidate
+            allowed.update(path for path in added if Path(path).parts[0] in
+                           {root.name for root in scaffolds | {candidate}})
+    if {path: digest for path, digest in snapshot.items() if path not in allowed} != baseline:
+        raise SubmissionViolation("public input changed")
+    return collect_artifact(workspace, project)
 
 
 class AgentSession:
@@ -226,6 +333,7 @@ class AgentSession:
         self.log = None
         self.root = None
         self.container_name = None
+        self.duckdb_storage = None
         self.started = 0.0
         self.stopped = False
 
@@ -247,7 +355,20 @@ class AgentSession:
         self.started = time.monotonic()
         self.root = Path(tempfile.mkdtemp(prefix="agent-", dir=attempts))
         self.workspace = self.root / "workspace"
-        self.snapshot = public_snapshot(Path(self.config.inputs_root) / self.task.task_id)
+        inputs = Path(self.config.inputs_root).resolve()
+        if self.task.destination == "duckdb":
+            self.duckdb_storage = Path(
+                tempfile.mkdtemp(prefix="elt-duckdb-", dir=duckdb_storage_root(self.config))
+            )
+            # The Airbyte worker has a different UID on Docker Desktop.
+            self.duckdb_storage.chmod(0o733)
+            staged = self.root / "inputs"
+            stage_duckdb_input(
+                inputs / self.task.task_id, staged / self.task.task_id, self.duckdb_storage,
+                agent_feedback=self.config.agent_feedback,
+            )
+            inputs = staged
+        self.snapshot = public_snapshot(inputs / self.task.task_id)
         await self.bridge.start()
         attempt_id = "tinker-" + uuid.uuid4().hex[:16]
         self.container_name = attempt_id + "-" + self.task.task_id
@@ -267,8 +388,9 @@ class AgentSession:
             "host_url": f"http://127.0.0.1:{self.bridge.port}/v1",
             "container_url": f"http://{self.config.bridge_container_host}:{self.bridge.port}/v1",
             "token": self.bridge.token,
-            "image": self.config.image or IMAGES[self.config.agent],
-            "inputs_root": str(Path(self.config.inputs_root).resolve()),
+            "image": agent_image(self.config, self.task.destination),
+            "inputs_root": str(inputs),
+            "duckdb_storage": str(self.duckdb_storage) if self.duckdb_storage else None,
             "agents_root": str(Path(self.config.agents_root).resolve()),
         }
         spec_file = self.root / "worker.json"
@@ -304,8 +426,14 @@ class AgentSession:
             if self.bridge.failure in completed:
                 raise AgentFault(self.bridge.failure.result())
             if self.done in completed:
+                reason = self._swe_status("runtime_failure")
+                if reason in SWE_RUNTIME_FAILURES:
+                    raise AgentFault(reason)
                 if self.done.result() != 0:
-                    raise AgentFault("agent_worker_failed")
+                    logger.warning("Agent worker for %s exited with status %s. Private log at %s",
+                                   self.task.task_id, self.done.result(), self.root / "worker.log")
+                    reason = self._swe_status("startup_failure")
+                    raise AgentFault(reason if reason in SWE_STARTUP_FAILURES else "agent_worker_failed")
                 return None
             return pending.result()
         finally:
@@ -313,10 +441,44 @@ class AgentSession:
                 pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
 
+    def _swe_status(self, field: str) -> str | None:
+        if self.config.agent != "swe" or self.root is None:
+            return None
+        try:
+            data = json.loads((self.root / "result.json").read_text())
+        except (OSError, ValueError):
+            return None
+        value = data.get(field) if isinstance(data, dict) else None
+        return value if isinstance(value, str) else None
+
+    def swe_exit_status(self) -> str | None:
+        status = self._swe_status("exit_status")
+        if status and re.fullmatch(r"[a-z_]{1,40}|submitted \([a-z_]{1,40}\)", status):
+            return status
+        return None
+
     def artifact(self):
-        if public_snapshot(self.workspace) != self.snapshot:
-            raise SubmissionViolation("public input changed")
-        return collect_artifact(self.workspace)
+        return submission_artifact(
+            self.workspace, self.snapshot,
+            swe=self.config.agent == "swe", duckdb=self.task.destination == "duckdb",
+        )
+
+    def duckdb_replay_receipt(self) -> dict:
+        from elt_taskgen.runtime.process_compliance import (
+            ProcessComplianceError,
+            find_terraform_state,
+            terraform_state_connections,
+        )
+
+        state = find_terraform_state(self.workspace / "elt")
+        try:
+            ids = (
+                sorted(terraform_state_connections(state))
+                if state and state.stat().st_size <= 4 * 1024 * 1024 else []
+            )
+        except ProcessComplianceError:
+            ids = []
+        return {"connection_ids": ids, "storage": str(self.duckdb_storage)}
 
     async def stop_worker(self):
         if self.stopped:
@@ -375,11 +537,16 @@ class AgentSession:
             finally:
                 await self.bridge.close()
         finally:
-            if self.log:
-                self.log.close()
-                self.log = None
-            if self.root:
-                (self.root / "worker.json").unlink(missing_ok=True)
-            if self.lock:
-                self.lock.close()
-                self.lock = None
+            try:
+                if self.log:
+                    self.log.close()
+                    self.log = None
+                if self.root:
+                    (self.root / "worker.json").unlink(missing_ok=True)
+                if self.duckdb_storage and self.stopped:
+                    shutil.rmtree(self.duckdb_storage)
+                    self.duckdb_storage = None
+            finally:
+                if self.lock:
+                    self.lock.close()
+                    self.lock = None
