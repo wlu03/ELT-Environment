@@ -320,6 +320,9 @@ class DuckDBTargetTests(unittest.TestCase):
             target = root / "staged"
             stage_duckdb_input(source, root / "baseline", root / "attempt")
             self.assertFalse((root / "baseline" / "check_streams.py").exists())
+            staged = yaml.safe_load((root / "baseline/config.yaml").read_text())
+            self.assertEqual(staged["postgres"]["config"]["ssl_mode"], {"disable": {}})
+            self.assertNotIn("ssl_mode", yaml.safe_load(config_path.read_text())["postgres"]["config"])
             stage_duckdb_input(source, target, root / "attempt", agent_feedback=True)
             self.assertIn("check_streams.py", public_snapshot(target))
             state = target / "elt" / "terraform.tfstate"

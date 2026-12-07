@@ -50,6 +50,9 @@ at a time. Wait for each sync to finish before starting the next or opening dbt.
 Use the assigned connector definition_id from config.yaml on every source,
 including typed File resources. For Flat Files, keep the supplied URL, table
 name, and format. The scoped gateway will reject other endpoints or IDs.
+For PostgreSQL, set the Terraform connector's ssl_mode from postgres.config.ssl_mode.
+For local plaintext fixtures, use ssl_mode = { disable = {} } explicitly, since
+omitting it can make Airbyte require SSL during stream discovery.
 For an S3 source, pass the access key, secret key, and endpoint from config.yaml
 to the connector. These local fixtures still require the configured credentials.
 The connector writes <schema>._airbyte_raw_<stream> with a JSON _airbyte_data

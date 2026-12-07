@@ -57,6 +57,9 @@ def stage_duckdb_input(source: Path, target: Path, storage: Path, *, agent_feedb
         storage, document["duckdb"]["config"].get("airbyte_directory", "/local"),
     )
     document["duckdb"]["config"] = connector
+    postgres = document.get("postgres", {}).get("config")
+    if isinstance(postgres, dict):
+        postgres.setdefault("ssl_mode", {"disable": {}})
     shutil.copytree(source, target, ignore=shutil.ignore_patterns("*_credential.json"))
     (target / "config.yaml").write_text(yaml.safe_dump(document, sort_keys=False))
     (target / "profiles.yml").write_text(yaml.safe_dump(duckdb_profile()))
