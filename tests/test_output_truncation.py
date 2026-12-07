@@ -13,6 +13,7 @@ from elt_environment.agent_worker import (
 )
 from elt_environment.env import EltEnv
 from elt_environment.outcomes import ValidReward
+from elt_environment.protocol import Request
 from elt_environment.runner import AgentConfig, AgentFault, AgentSession
 
 
@@ -62,6 +63,50 @@ class OutputTruncationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.metrics["format_error"], 1.0)
         self.assertFalse(result.metrics.get("output_truncated"))
         grader.assert_not_awaited()
+
+    async def test_openhands_reprompts_once_and_grades_saved_work_if_retry_is_malformed(self):
+        self.env.agent = AgentConfig(agent="openhands", max_turns=3, max_tokens=4, context_length=20)
+        messages = [{"role": "user", "content": "Write a dbt model."}]
+        self.env.pending = SimpleNamespace(
+            request=Request("chat", {}, messages, [], set()),
+            reply=asyncio.get_running_loop().create_future(),
+        )
+        observation = SimpleNamespace(length=10)
+        self.renderer.build_generation_prompt.return_value = observation
+
+        retry = await self.env.step([5], extra={"stop_reason": "stop"})
+
+        self.assertFalse(retry.episode_done)
+        self.assertIs(retry.next_observation, observation)
+        self.assertEqual(retry.metrics["format_retry"], 1.0)
+        self.assertFalse(self.env.pending.reply.done())
+        self.assertEqual(len(messages), 1)
+        self.assertIn("No tool call ran", self.renderer.build_generation_prompt.call_args.args[0][-1]["content"])
+
+        with patch("elt_environment.env.run_grader", new_callable=AsyncMock) as grader:
+            grader.return_value = ValidReward(0.5)
+            result = await self.env.step([6], extra={"stop_reason": "stop"})
+
+        self.assertTrue(result.episode_done)
+        self.assertEqual(result.reward, 0.5)
+        self.assertEqual(result.metrics["format_error"], 1.0)
+        self.assertEqual(result.metrics["format_retries"], 1.0)
+        self.assertEqual(result.metrics["model_calls"], 2.0)
+        self.assertFalse(self.env.pending.reply.done())
+        grader.assert_awaited_once()
+
+    async def test_openhands_format_recovery_counts_toward_turn_limit(self):
+        self.env.agent = AgentConfig(agent="openhands", max_turns=1)
+        self.env.pending = SimpleNamespace(reply=asyncio.get_running_loop().create_future())
+
+        with patch("elt_environment.env.run_grader", new_callable=AsyncMock) as grader:
+            grader.return_value = ValidReward(0.5)
+            result = await self.env.step([5], extra={"stop_reason": "stop"})
+
+        self.assertEqual(result.reward, 0.5)
+        self.assertEqual(result.metrics["agent_budget_exhausted"], 1.0)
+        self.assertEqual(result.metrics["format_error"], 1.0)
+        self.renderer.build_generation_prompt.assert_not_called()
 
     async def test_reported_swe_exit_preserves_replay_score(self):
         self.env.agent = AgentConfig(agent="swe")

@@ -440,6 +440,27 @@ class DuckDBTargetTests(unittest.TestCase):
             with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
                 submission_artifact(root, baseline, swe=True, duckdb=True)
 
+    def test_openhands_duckdb_allows_development_scratch_but_protects_public_inputs(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "check_job_status.py").write_text("print('public helper')\n")
+            (root / "elt").mkdir()
+            baseline = public_snapshot(root)
+            (root / "elt/main.tf").write_text("terraform {}\n")
+            (root / ".user.yml").write_text("id: example\n")
+            (root / "logs").mkdir()
+            (root / "logs/dbt.log").write_text("dbt run\n")
+            (root / "trigger_one.py").write_text("print('development scratch')\n")
+            (root / ".terraform.lock.hcl").write_text("# Terraform provider lock\n")
+
+            self.assertEqual(submission_artifact(root, baseline, swe=False, duckdb=True, openhands=True), {
+                "elt/main.tf": "terraform {}\n",
+            })
+
+            (root / "check_job_status.py").write_text("print('changed helper')\n")
+            with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
+                submission_artifact(root, baseline, swe=False, duckdb=True, openhands=True)
+
     def test_sibling_dbt_project_is_staged_under_elt(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / "workspace"

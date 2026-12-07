@@ -22,7 +22,7 @@ import yaml
 
 from duckdb_evaluation import (
     ENVIRONMENT, IMAGE, LOCAL_ROOT, MODELS, TASKGEN, DuckDBGateway, connect_egress,
-    discard_gateway_failure, environment_variables, inkling_tokenizer_ready, read, register_duckdb, run_probe,
+    discard_gateway_failure, environment_variables, inkling_tokenizer_ready, priority_tasks, read, register_duckdb, run_probe,
     runtime_smoke, safe_agent_network, save_gateway_requests, start_desktop_relay, verify_airbyte_gateway, write,
 )
 from elt_bench_sources import check_task, load_task, stage_sources
@@ -236,7 +236,7 @@ def stage_task(task, release, inputs, config):
 
 
 def run_task(task, database, database_names, api_archive, client, credentials, url, output, smoke,
-             bench_runtime, row_count, label):
+             bench_runtime, row_count, label, agent="swe"):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     # The largest published fixtures exceed a fixed 25-minute sync budget.
     sync_timeout = max(1500, 600 + row_count // 10_000)
@@ -297,7 +297,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             write(runtime, runtime_config)
             result = run_probe(release=release, inputs=inputs, output=output, network=network,
                                port=port, runtime=runtime, label=label, local_root=bench_runtime.storage,
-                               grader="elt_environment.elt_bench_grader",
+                               grader="elt_environment.elt_bench_grader", agent=agent,
                                agent_timeout_s=max(7200, sync_timeout + 900),
                                grader_deadline_s=max(7200, 2 * sync_timeout + 1800))
             return discard_gateway_failure(output, task.name, result, gateway)
@@ -320,9 +320,9 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                     client.delete_workspace(workspace)
 
 
-def report(output, roster, failures, status, label, lane=None):
+def report(output, roster, failures, status, label, lane=None, agent="swe"):
     if lane is None:
-        write_report(output, roster, failures, status, label)
+        write_report(output, roster, failures, status, label, agent)
         return
     with (output / ".report.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -330,21 +330,21 @@ def report(output, roster, failures, status, label, lane=None):
         lanes = [read(path) for path in output.glob("lane-*.json")]
         pending = {task: reason for worker in lanes for task, reason in worker["unscored"].items()}
         state = "running" if any(worker["status"] == "running" for worker in lanes) else "incomplete"
-        write_report(output, roster, pending, state, label)
+        write_report(output, roster, pending, state, label, agent)
 
 
-def write_report(output, roster, failures, status, label):
+def write_report(output, roster, failures, status, label, agent="swe"):
     scores = {}
     for task in roster:
         path = output / label / task / "summary.json"
         if path.is_file():
             result = read(path)
-            if not result["groups_discarded"]:
+            if not result["groups_discarded"] and result.get("agent") == agent:
                 scores[task] = result["mean_reward"]
     if len(scores) == len(roster):
         status = "complete"
     write(output / "suite_summary.json", {
-        "benchmark": "ELT-Bench++", "backend": "duckdb", "model": MODELS[label][0],
+        "benchmark": "ELT-Bench++", "backend": "duckdb", "model": MODELS[label][0], "agent": agent,
         "status": status, "task_count": len(roster), "scored": len(scores),
         "full_passes": sum(value == 1.0 for value in scores.values()),
         "mean_reward": sum(scores.values()) / len(scores) if scores else None,
@@ -358,7 +358,10 @@ def main():
     parser.add_argument("--assets", type=Path, default=STATE / "assets")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--model", choices=("inkling", "inkling-mini"), default="inkling")
+    parser.add_argument("--agent", choices=("swe", "openhands"), default="swe")
     parser.add_argument("--runtime-namespace", help="Use a separate Docker and DuckDB namespace.")
+    parser.add_argument("--parallel-with-generated", action="store_true",
+                        help="Run beside the generated suite using an isolated runtime namespace.")
     parser.add_argument("--lane", type=int, choices=(1, 2),
                         help="Run one half of the roster with isolated storage on shared Airbyte.")
     parser.add_argument("--task-id", action="append", help="Evaluate only the named task(s).")
@@ -366,12 +369,13 @@ def main():
     action.add_argument("--check", action="store_true", help="Validate assets without Docker or inference.")
     action.add_argument("--smoke", action="store_true", help="Start the selected task runtime without inference.")
     args = parser.parse_args()
-    if args.lane is not None and not args.runtime_namespace:
-        parser.error("--lane requires --runtime-namespace")
+    if (args.lane is not None or args.parallel_with_generated) and not args.runtime_namespace:
+        parser.error("--lane and --parallel-with-generated require --runtime-namespace")
     label = args.model
     model = MODELS[label][0]
     if args.output is None:
-        args.output = STATE / ("run" if label == "inkling" else label)
+        args.output = STATE / (("run" if label == "inkling" else label) if args.agent == "swe"
+                               else f"{label}-{args.agent}")
     bench_runtime = BenchmarkRuntime()
     if args.runtime_namespace is not None:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,19}", args.runtime_namespace):
@@ -391,7 +395,8 @@ def main():
     selected = args.task_id or default_tasks
     if set(selected) - set(lane_tasks):
         parser.error("Each selected task must belong to this ELT-Bench roster or lane.")
-    tasks = sorted(set(selected), key=lambda name: (sum(counts[name].values()), name))
+    priority = priority_tasks(output)
+    tasks = sorted(set(selected), key=lambda name: (name not in priority, sum(counts[name].values()), name))
     rest = yaml.safe_load((bench / "setup" / "elt_snowflake.yaml").read_text())
     with ZipFile(assets / "data_db.zip") as database, ZipFile(assets / "data_api.zip") as api_archive:
         database_names = {name.casefold(): name for name in database.namelist()}
@@ -422,20 +427,25 @@ def main():
             fcntl.flock(lane_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not args.smoke:
-                report(output, roster, failures, "running", label, args.lane)
+                report(output, roster, failures, "running", label, args.lane, args.agent)
             for task in tasks:
                 dest = output / ("smoke" if args.smoke else label) / task.name
                 summary = dest / "summary.json"
-                if summary.is_file() and not read(summary)["groups_discarded"]:
-                    print(f"{task.name}: reusing saved score", flush=True)
-                    continue
+                if summary.is_file():
+                    saved = read(summary)
+                    if not saved["groups_discarded"]:
+                        if saved.get("agent") != args.agent:
+                            parser.error(f"{summary} was scored by another agent; use a separate --output")
+                        print(f"{task.name}: reusing saved score", flush=True)
+                        continue
                 print(f"Starting {model} on ELT-Bench task {task.name}", flush=True)
                 for attempt in range(2 if not args.smoke else 1):
                     try:
-                        with (nullcontext() if args.lane is not None else airbyte_lease("airbyte-attempt.lock")):
+                        parallel = args.lane is not None or args.parallel_with_generated
+                        with (nullcontext() if parallel else airbyte_lease("airbyte-attempt.lock")):
                             result = run_task(task, database, database_names, api_archive, client,
                                               credentials, url, dest, args.smoke, bench_runtime,
-                                              sum(counts[task.name].values()), label)
+                                              sum(counts[task.name].values()), label, args.agent)
                         if result is None or not result["groups_discarded"]:
                             failures.pop(task.name, None)
                             print(f"{task.name}: " + ("smoke passed" if result is None else
@@ -446,10 +456,11 @@ def main():
                         failures[task.name] = f"{type(error).__name__}: {error}"
                     print(f"{task.name}: attempt {attempt + 1} unscored: {failures[task.name]}", flush=True)
                 if not args.smoke:
-                    report(output, roster, failures, "running", label, args.lane)
+                    report(output, roster, failures, "running", label, args.lane, args.agent)
             if not args.smoke:
                 complete = not failures and len(tasks) == len(lane_tasks)
-                report(output, roster, failures, "complete" if complete else "incomplete", label, args.lane)
+                report(output, roster, failures, "complete" if complete else "incomplete", label, args.lane,
+                       args.agent)
         if failures:
             raise SystemExit(f"{len(failures)} selected tasks remain unscored")
 
