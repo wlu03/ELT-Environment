@@ -8,7 +8,7 @@ import logging
 import random
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import chz
@@ -90,6 +90,8 @@ class EltEnv(Env):
         self.session = session_factory(task, renderer, agent)
         self.pending = None
         self.turns = 0
+        self.format_retries = 0
+        self.retrying_format = False
 
     @property
     def stop_condition(self) -> StopCondition:
@@ -129,15 +131,16 @@ class EltEnv(Env):
 
             if stop_reason is None and len(action) >= self.agent.max_tokens:
                 return await self._grade_workspace(budget=True, truncated=True)
-            return self._final(0.0, {"format_error": 1.0, "model_calls": float(self.turns)})
+            return await self._handle_format_error()
         try:
             reply = completion(
                 self.pending.request, message, self.pending.observation.length, len(action)
             )
         except (ValueError, TypeError):
-            return self._final(0.0, {"format_error": 1.0, "model_calls": float(self.turns)})
+            return await self._handle_format_error()
         if self.pending.reply.done():
             raise DiscardGroupSignal("provider_connection_lost")
+        self.retrying_format = False
         self.pending.reply.set_result(reply)
         try:
             self.pending = await self.session.next_request()
@@ -158,13 +161,39 @@ class EltEnv(Env):
         except AgentFault as error:
             raise DiscardGroupSignal(str(error)) from error
 
-    async def _grade_workspace(self, *, budget: bool, truncated: bool = False) -> StepResult:
+    async def _handle_format_error(self) -> StepResult:
+        if self.agent.agent != "openhands":
+            return self._final(0.0, {"format_error": 1.0, "model_calls": float(self.turns)})
+        if self.pending.reply.done():
+            raise DiscardGroupSignal("provider_connection_lost")
+        budget = self.turns >= self.agent.max_turns
+        if not self.retrying_format and not budget:
+            request = self.pending.request
+            correction = {
+                "role": "user",
+                "content": "Your previous response could not be parsed. No tool call ran. "
+                           "Send the next tool call with complete, valid JSON, including every closing brace.",
+            }
+            observation = replace(request, messages=[*request.messages, correction]).render(self.renderer)
+            if observation.length + self.agent.max_tokens <= self.agent.context_length:
+                self.pending.observation = observation
+                self.format_retries += 1
+                self.retrying_format = True
+                return StepResult(reward=0.0, episode_done=False, next_observation=observation,
+                                  next_stop_condition=self.stop_condition, metrics={"format_retry": 1.0})
+            budget = True
+        return await self._grade_workspace(budget=budget, format_error=True)
+
+    async def _grade_workspace(self, *, budget: bool, truncated: bool = False,
+                               format_error: bool = False) -> StepResult:
         metrics = {
-            "format_error": 0.0,
+            "format_error": float(format_error),
             "model_calls": float(self.turns),
             "agent_budget_exhausted": float(budget),
             "output_truncated": float(truncated),
         }
+        if self.format_retries:
+            metrics["format_retries"] = float(self.format_retries)
         try:
 
 

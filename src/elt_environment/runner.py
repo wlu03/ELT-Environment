@@ -77,7 +77,8 @@ class AgentConfig:
             raise ValueError("turn, token, context and timeout limits must be positive")
         if self.max_tokens >= self.context_length:
             raise ValueError("max_tokens must leave room for the prompt")
-        if self.agent in {"claude", "openhands"} and self.bridge_bind_host == "127.0.0.1":
+        local_relay = self.agent == "openhands" and self.duckdb_control_port is not None
+        if self.agent in {"claude", "openhands"} and self.bridge_bind_host == "127.0.0.1" and not local_relay:
             raise ValueError("container model calls require bridge_bind_host=0.0.0.0")
 
 
@@ -132,6 +133,8 @@ def preflight(config: AgentConfig, tasks=(), *, docker: bool = True):
 
 
 def agent_image(config: AgentConfig, destination: str | None = None) -> str:
+    if destination == "duckdb" and config.agent == "openhands":
+        return config.image or "elt-openhands-duckdb"
     return config.image or ("elt-swe-duckdb" if destination == "duckdb" else IMAGES[config.agent])
 
 
@@ -150,8 +153,10 @@ def validate_input(config: AgentConfig, task):
     if config.agent == "spider" and task.destination != "snowflake":
         raise ValueError("the original Spider tools support Snowflake only")
     if task.destination == "duckdb":
-        if config.agent != "swe":
-            raise ValueError("DuckDB development is supported with agent=swe")
+        if config.agent not in {"swe", "openhands"}:
+            raise ValueError("DuckDB development requires agent=swe or agent=openhands")
+        if config.agent == "openhands" and not config.duckdb_control_port:
+            raise ValueError("OpenHands DuckDB development requires the private control relay")
         duckdb_storage_root(config)
     source = Path(config.inputs_root).resolve() / task.task_id
     if source.is_symlink() or not source.is_dir():
@@ -279,25 +284,25 @@ def is_dbt_scaffold(root: Path, files: set[str]) -> bool:
     return True
 
 
-def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool):
+def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool, openhands=False):
     snapshot = public_snapshot(workspace)
     added = snapshot.keys() - baseline.keys()
     allowed = set()
     project = None
-    if swe:
+    if swe or (duckdb and openhands):
         allowed.update(
             path for path in added
-            if path in {"model.patch", ".user.yml"} or re.fullmatch(r"logs/dbt\.log(?:\.\d+)?", path)
+            if path == ".user.yml" or (swe and path == "model.patch") or re.fullmatch(r"logs/dbt\.log(?:\.\d+)?", path)
         )
     if duckdb:
         protected_roots = {Path(path).parts[0] for path in baseline} | {
             "elt", "schemas", "documentation", "logs",
         }
-        scratch_suffixes = {".sql", ".log", ".py", ".sh"} if swe else {".sql"}
+        scratch_suffixes = {".sql", ".log", ".py", ".sh"} if swe or openhands else {".sql"}
         allowed.update(
             path for path in added
             if len(Path(path).parts) == 1 and (
-                Path(path).suffix in scratch_suffixes or (swe and path == ".terraform.lock.hcl")
+                Path(path).suffix in scratch_suffixes or ((swe or openhands) and path == ".terraform.lock.hcl")
             )
         )
         projects = [
@@ -333,6 +338,7 @@ class AgentSession:
         self.log = None
         self.root = None
         self.container_name = None
+        self.model_relay_name = None
         self.duckdb_storage = None
         self.started = 0.0
         self.stopped = False
@@ -371,6 +377,8 @@ class AgentSession:
         await self.bridge.start()
         attempt_id = "tinker-" + uuid.uuid4().hex[:16]
         self.container_name = attempt_id + "-" + self.task.task_id
+        if self.config.agent == "openhands" and self.task.destination == "duckdb":
+            self.model_relay_name = attempt_id + "-model"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             openhands_port = sock.getsockname()[1]
@@ -381,6 +389,8 @@ class AgentSession:
             "attempt_id": attempt_id,
             "attempt_root": str(self.root),
             "container_name": self.container_name,
+            "model_relay_name": self.model_relay_name,
+            "model_bridge_port": self.bridge.port,
             "workspace": str(self.workspace),
             "result_file": str(self.root / "result.json"),
             "openhands_port": openhands_port,
@@ -460,6 +470,7 @@ class AgentSession:
         return submission_artifact(
             self.workspace, self.snapshot,
             swe=self.config.agent == "swe", duckdb=self.task.destination == "duckdb",
+            openhands=self.config.agent == "openhands",
         )
 
     def duckdb_replay_receipt(self) -> dict:
@@ -491,13 +502,12 @@ class AgentSession:
                 await self.done
             except ProcessLookupError:
                 pass
-        if self.container_name:
-
+        for container_name in filter(None, (self.container_name, self.model_relay_name)):
             process = await asyncio.create_subprocess_exec(
                 "docker",
                 "rm",
                 "-f",
-                self.container_name,
+                container_name,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -515,7 +525,7 @@ class AgentSession:
                     "ps",
                     "-q",
                     "--filter",
-                    f"name=^{self.container_name}$",
+                    f"name=^{container_name}$",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                 )

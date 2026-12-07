@@ -320,6 +320,9 @@ class DuckDBTargetTests(unittest.TestCase):
             target = root / "staged"
             stage_duckdb_input(source, root / "baseline", root / "attempt")
             self.assertFalse((root / "baseline" / "check_streams.py").exists())
+            staged = yaml.safe_load((root / "baseline/config.yaml").read_text())
+            self.assertEqual(staged["postgres"]["config"]["ssl_mode"], {"disable": {}})
+            self.assertNotIn("ssl_mode", yaml.safe_load(config_path.read_text())["postgres"]["config"])
             stage_duckdb_input(source, target, root / "attempt", agent_feedback=True)
             self.assertIn("check_streams.py", public_snapshot(target))
             state = target / "elt" / "terraform.tfstate"
@@ -439,6 +442,27 @@ class DuckDBTargetTests(unittest.TestCase):
             (root / "config.yaml").write_text("public: false\n")
             with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
                 submission_artifact(root, baseline, swe=True, duckdb=True)
+
+    def test_openhands_duckdb_allows_development_scratch_but_protects_public_inputs(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "check_job_status.py").write_text("print('public helper')\n")
+            (root / "elt").mkdir()
+            baseline = public_snapshot(root)
+            (root / "elt/main.tf").write_text("terraform {}\n")
+            (root / ".user.yml").write_text("id: example\n")
+            (root / "logs").mkdir()
+            (root / "logs/dbt.log").write_text("dbt run\n")
+            (root / "trigger_one.py").write_text("print('development scratch')\n")
+            (root / ".terraform.lock.hcl").write_text("# Terraform provider lock\n")
+
+            self.assertEqual(submission_artifact(root, baseline, swe=False, duckdb=True, openhands=True), {
+                "elt/main.tf": "terraform {}\n",
+            })
+
+            (root / "check_job_status.py").write_text("print('changed helper')\n")
+            with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
+                submission_artifact(root, baseline, swe=False, duckdb=True, openhands=True)
 
     def test_sibling_dbt_project_is_staged_under_elt(self):
         with tempfile.TemporaryDirectory() as scratch:
