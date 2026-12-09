@@ -1,4 +1,4 @@
-"""Evaluate the frozen 50-task DuckDB suite using isolated SWE-agent sessions."""
+"""Evaluate the frozen DuckDB suite using the selected agent harness."""
 
 from __future__ import annotations
 
@@ -287,9 +287,11 @@ def verify_airbyte_gateway(server, scoped, workspace):
 
 def run_probe(*, release, inputs, output, network, port, runtime, label="inkling",
               local_root=LOCAL_ROOT, grader="elt_environment.duckdb_grader", agent_feedback=False,
-              agent_timeout_s=None, grader_deadline_s=None, agent="swe"):
+              agent_timeout_s=None, grader_deadline_s=None, agent="swe", agent_python=None):
     model, renderer = MODELS[label]
-    if agent in SHORTLIST_AGENTS:
+    if agent_python is not None:
+        worker = Path(agent_python).expanduser().absolute()
+    elif agent in SHORTLIST_AGENTS:
         worker = COORDINATOR
     else:
         worker = OPENHANDS_WORKER if agent == "openhands" else WORKER
@@ -504,7 +506,8 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, exec
             result = (execute or run_probe)(
                 release=release, inputs=inputs, output=output, network=solver_network, port=port,
                 runtime=runtime, label=label, local_root=local_root, agent_feedback=args.agent_feedback,
-                **({"agent": getattr(args, "agent", "swe")} if execute is None else {}),
+                **({"agent": getattr(args, "agent", "swe"),
+                    "agent_python": getattr(args, "agent_python", None)} if execute is None else {}),
             )
             result = discard_gateway_failure(output, task, result, gateway)
             if result["groups_discarded"]:
@@ -592,6 +595,7 @@ def main():
     parser.add_argument("--task-id", action="append")
     parser.add_argument("--model", choices=MODELS, help="Run only this model.")
     parser.add_argument("--agent", choices=DUCKDB_AGENTS, default="swe")
+    parser.add_argument("--agent-python", type=Path, help="Python interpreter for the selected agent worker.")
     parser.add_argument("--agent-feedback", action="store_true")
     parser.add_argument("--checkpoint-after", type=int, choices=range(1, 101), metavar="SCORES")
     parser.add_argument("--retry-unscored", action="store_true")

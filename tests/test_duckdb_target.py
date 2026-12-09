@@ -16,7 +16,9 @@ import yaml
 from task_fixtures import write_bundle
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
-from elt_environment.agent_worker import configure_claude_duckdb, duckdb_sync_steps
+from elt_environment.agent_worker import (
+    configure_claude_duckdb, configure_codex_duckdb, duckdb_sync_steps, start_duckdb_host_solver,
+)
 from elt_environment.duckdb_grader import (
     DbtReplayError, invalid_s3_stream, missing_required_streams, run_dbt, settle_jobs,
     stage_submission,
@@ -284,12 +286,45 @@ class DuckDBTargetTests(unittest.TestCase):
                                            duckdb_local_root=str(root)), task)
             with self.assertRaisesRegex(ValueError, "duckdb_local_root"):
                 validate_input(AgentConfig(agent="swe", inputs_root=str(root / "public")), task)
-            with self.assertRaisesRegex(ValueError, "agent=swe"):
-                validate_input(AgentConfig(agent="codex", inputs_root=str(root / "public")), task)
+            for agent in ("codex", "spider"):
+                with self.subTest(agent=agent):
+                    host = AgentConfig(agent=agent, inputs_root=str(root / "public"), duckdb_local_root=str(root))
+                    host.validate()
+                    validate_input(host, task)
+                    self.assertEqual(agent_image(host, task.destination), "elt-swe-duckdb")
             settings = task.public_dir / "config.yaml"
             settings.write_text(settings.read_text().replace(WORKSPACE, "development-template"))
             with self.assertRaisesRegex(ValueError, "scoped Airbyte development workspace"):
                 validate_input(config, task)
+
+    def test_codex_duckdb_uses_the_attempt_storage_on_an_internal_network(self):
+        upstream = SimpleNamespace(TASK_INSTRUCTION="7. Trigger all jobs\n8. Monitor them\n")
+        spec = {"network": "private-solver", "image": "elt-swe-duckdb", "duckdb_storage": "/test/duckdb"}
+        configure_codex_duckdb(upstream, spec)
+        self.assertEqual(upstream.get_destination("duckdb").display_name, "DuckDB")
+        self.assertEqual(upstream.prepare_destination("duckdb", Path("fixture"), None), "elt_models")
+        self.assertIn("before triggering the next sync", upstream.TASK_INSTRUCTION)
+        self.assertIn("/duckdb/warehouse.duckdb", upstream.TASK_INSTRUCTION)
+        self.assertIn("under /workspace/elt", upstream.TASK_INSTRUCTION)
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "elt_environment.agent_worker.subprocess.check_output", return_value="true\n",
+        ) as inspect, patch("elt_environment.agent_worker.subprocess.run") as run:
+            workspace = Path(directory)
+            upstream.ensure_container("attempt-solver", workspace)
+            self.assertEqual(inspect.call_args.args[0][-1], "private-solver")
+            command = run.call_args.args[0]
+            self.assertEqual([command[i + 1] for i, flag in enumerate(command) if flag == "-v"],
+                             [f"{workspace.resolve()}:/workspace", "/test/duckdb:/duckdb"])
+            self.assertIn("--pull=never", command)
+            self.assertIn("--read-only", command)
+            self.assertNotIn("--env", command)
+
+    def test_duckdb_host_solver_rejects_a_non_internal_network(self):
+        with patch("elt_environment.agent_worker.subprocess.check_output", return_value="false\n"), patch(
+            "elt_environment.agent_worker.subprocess.run",
+        ) as run, self.assertRaisesRegex(ValueError, "private solver network"):
+            start_duckdb_host_solver({"network": "public"}, "attempt-solver", Path("workspace"))
+        run.assert_not_called()
 
     def test_claude_duckdb_uses_the_scoped_relay_and_attempt_mounts(self):
         upstream = SimpleNamespace(

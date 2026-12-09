@@ -11,7 +11,8 @@ files, logs, or unrelated demonstration traces from ELT-Bench. The
 ELT-Environment glue in both branches provides the same model bridge endpoint
 structure, isolation, seeded task staging, artifact collection, and grader.
 The original arm keeps historical harness behavior, including its tool-call
-IDs and prompts. OpenHands pins the original `1.19.1` SDK and compatible
+IDs and execution loops. Both arms adapt the destination instructions for
+DuckDB. OpenHands pins the original `1.19.1` SDK and compatible
 ACP and `lmnr` versions outside the imported runner files. The fixed arm uses
 `1.66.0`, so its paired delta includes the SDK and transport change.
 
@@ -60,10 +61,28 @@ On the **fixed** checkout, follow the OpenHands 1.66.0 instructions in
 checkout has the shortlist build and smoke instructions in
 `agents/harnesses/README.md`.
 
-For the built-in DuckDB evaluator, compare `swe`, `claude`, or `openhands`
-to the same agent ID on the other branch. For example, after setup, run this
-from each worktree with the same `BENCH`, `ASSETS`, and task list. Set
-`ARM` to `original` or `fixed` and use a fresh output directory per repeat.
+All five original harnesses (`swe`, `claude`, `openhands`, `codex`, and
+`spider`) use the built-in DuckDB evaluator on both arms. Codex uses the
+Agents SDK's shell and patch tools. Spider uses its existing `LOCAL_DB_SQL`
+action against the attempt's DuckDB file. Both use `elt-swe-duckdb` and
+connect to Tinker through the host, without a cloud warehouse or a custom
+grader. Spider's cloud target is still Snowflake.
+
+Use the same worker versions on both arms. Give `--agent-python` the path
+to the selected agent's environment if it differs from the default shared
+worker. The Codex worker needs `openai-agents` with native shell and patch
+support and `PyYAML`. A worker for Spider's DuckDB path can be installed
+without its cloud connector dependencies:
+
+```bash
+uv venv --python 3.12 .state/spider-duckdb
+uv pip install --python .state/spider-duckdb/bin/python \
+  docker==7.2.0 gymnasium==0.28.1 openai pandas requests PyYAML
+```
+
+Run from each worktree with the same `BENCH`, `ASSETS`, agent and task
+list. Set `ARM` to `original` or `fixed` and use a fresh output directory
+per repeat:
 
 ```bash
 ../ELT-taskgen/.venv/bin/python runtime/elt_bench_evaluation.py \
@@ -71,11 +90,18 @@ from each worktree with the same `BENCH`, `ASSETS`, and task list. Set
   --task-id trains --output "$RESULTS/$ARM/swe/repeat-01"
 ```
 
-Spider is Snowflake-only. The original Codex SDK runner is a cloud-target
-runner. A paired comparison for either requires a separate identical grader
-and warehouse setup across arms. Codex CLI is a different harness from the
-Codex SDK. The five treatment-only clients are comparisons against other
-harnesses, not estimates of a paired fix effect.
+For Codex or Spider, set `AGENT` to `codex` or `spider` and `WORKER` to
+that agent's Python interpreter:
+
+```bash
+../ELT-taskgen/.venv/bin/python runtime/elt_bench_evaluation.py \
+  --bench "$BENCH" --assets "$ASSETS" --agent "$AGENT" --agent-python "$WORKER" \
+  --model inkling-mini --task-id trains --output "$RESULTS/$ARM/$AGENT/repeat-01"
+```
+
+Codex CLI (`codex-cli`) is a different harness from the Codex SDK. The five
+treatment-only clients are comparisons against other harnesses, not
+estimates of a paired fix effect.
 
 ## Report the effect
 

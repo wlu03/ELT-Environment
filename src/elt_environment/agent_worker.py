@@ -39,7 +39,7 @@ SWE_TOOL_STATE_FAILED = "swe_tool_state_failed"
 SWE_RUNTIME_FAILURES = frozenset({SWE_SHELL_RECOVERY_FAILED, SWE_TOOL_STATE_FAILED})
 PRIVATE_SDK_DOCKER_FLAGS = ("--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only")
 SHORTLIST_AGENTS = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents")
-DUCKDB_AGENTS = ("swe", "openhands", "claude", *SHORTLIST_AGENTS)
+DUCKDB_AGENTS = ("swe", "openhands", "claude", "codex", "spider", *SHORTLIST_AGENTS)
 SHORTLIST_IMAGE = "elt-duckdb-shortlist:20261208"
 SHORTLIST_RESULT_PREFIX = "ELT_HARNESS_RESULT "
 OPENHANDS_RELEASE = "1.66.0"
@@ -164,6 +164,79 @@ def load(path: Path):
     return module
 
 
+def start_duckdb_host_solver(spec: dict, name: str, workspace: Path) -> None:
+    network = subprocess.check_output(
+        ["docker", "network", "inspect", "--format", "{{.Internal}}", spec["network"]],
+        text=True, timeout=20,
+    ).strip()
+    if network != "true":
+        raise ValueError("DuckDB workers require the private solver network")
+    subprocess.run([
+        "docker", "run", "--rm", "--detach", "--pull=never", "--name", name,
+        "--network", spec["network"], "--network-alias", "elt-solver",
+        *PRIVATE_SDK_DOCKER_FLAGS, "--pids-limit=256", "--memory=4g", "--cpus=2",
+        "--tmpfs", "/tmp:rw,exec,nosuid,size=512m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
+        "-v", f"{workspace.resolve()}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
+        "-w", "/workspace", "--entrypoint", "sleep", spec["image"], "infinity",
+    ], capture_output=True, check=True, timeout=45)
+
+
+def duckdb_elt_instructions(spec: dict) -> str:
+    instructions = DUCKDB_INSTRUCTIONS.replace(
+        "in /workspace/elt or in a new directory directly under\n/workspace", "under /workspace/elt",
+    )
+    if spec.get("agent_feedback"):
+        instructions += "\nAfter applying Terraform, run python /workspace/check_streams.py.\n"
+    return instructions
+
+
+def spider_duckdb_environment(base, spec: dict):
+    import docker
+    from spider_agent.envs.spider_agent import DEFAULT_TIME_OUT
+
+    class DuckDBSpiderEnvironment(base):
+        def _construct_container(self):
+            host = os.environ.get("DOCKER_HOST")
+            if host and not os.environ.get("DOCKER_CONTEXT"):
+                self.docker_client = docker.from_env(timeout=DEFAULT_TIME_OUT + 10)
+            else:
+                endpoint = subprocess.check_output(
+                    ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                    text=True, timeout=10,
+                ).strip()
+                self.docker_client = docker.DockerClient(base_url=endpoint, timeout=DEFAULT_TIME_OUT + 10)
+            start_duckdb_host_solver(spec, self.container_name, Path(self.mnt_dir))
+            self.container = self.docker_client.containers.get(self.container_name)
+            return self.container
+
+        def create_file_action(self, action):
+            return self.controller.create_file(action.filepath, action.code) or f"Created {action.filepath}"
+
+        def edit_file_action(self, action):
+            return self.controller.edit_file(action.filepath, action.code) or f"Edited {action.filepath}"
+
+    return DuckDBSpiderEnvironment
+
+
+def configure_spider_duckdb(agent, spec: dict) -> None:
+    from spider_agent.agent.action import Bash, CreateFile, EditFile, LOCAL_DB_SQL, Terminate
+    from spider_agent.agent.prompts import ELT_SYSTEM
+
+    agent._AVAILABLE_ACTION_CLASSES = [Bash, Terminate, CreateFile, EditFile, LOCAL_DB_SQL]
+    actions = "".join(action.get_action_description().replace(
+        'database.sqlite', '/duckdb/warehouse.duckdb',
+    ).replace('data.sqlite', '/duckdb/warehouse.duckdb').replace('output="directly"', 'output="direct"').replace(
+        "SELECT name FROM sqlite_master WHERE type='table'", "SHOW ALL TABLES",
+    ) for action in agent._AVAILABLE_ACTION_CLASSES)
+    prompt = duckdb_sync_steps(ELT_SYSTEM.replace("Snowflake", "DuckDB"))
+    for action in ("SF_SAMPLE_ROWS", "SF_GET_TABLES", "SNOWFLAKE_EXEC_SQL"):
+        prompt = prompt.replace(action, "LOCAL_DB_SQL")
+    agent.system_message = prompt.format(
+        work_dir=agent.work_dir, action_space=actions, task=agent.instruction, max_steps=agent.max_steps,
+    ) + duckdb_elt_instructions(spec)
+    agent.history_messages[0]["content"][0]["text"] = agent.system_message
+
+
 def run_spider(spec: dict, root: Path):
     module = types.ModuleType("spider_agent.agent.models")
 
@@ -184,42 +257,50 @@ def run_spider(spec: dict, root: Path):
     from spider_agent.agent.agents import PromptAgent
     from spider_agent.envs.spider_agent import Spider_Agent_Env
 
-    prepare_destination(spec["destination"], Path(spec["inputs_root"]) / spec["task_id"])
-    public_input = Path(spec["attempt_root"]) / "spider-input"
-    shutil.copytree(
-        Path(spec["inputs_root"]) / spec["task_id"],
-        public_input,
-        ignore=shutil.ignore_patterns("*_credential.json"),
-    )
+    duckdb = spec["destination"] == "duckdb"
+    source = Path(spec["inputs_root"]) / spec["task_id"]
+    if duckdb:
+        public_input = Path(spec["workspace"])
+        environment = spider_duckdb_environment(Spider_Agent_Env, spec)
+        setup = []
+    else:
+        prepare_destination(spec["destination"], source)
+        public_input = Path(spec["attempt_root"]) / "spider-input"
+        environment = Spider_Agent_Env
+        setup = [{"type": "copy_all_subfiles", "parameters": {"dirs": [str(public_input)]}}]
+    shutil.copytree(source, public_input, ignore=shutil.ignore_patterns("*_credential.json"))
     instruction = (
         "You are required to build an ELT pipeline by extracting data from multiple sources, "
         "such as custom APIs, Postgres, MongoDB, flat files and cloud service S3. The extracted "
         "data will be loaded into a target system, Snowflake, followed by writing transformation "
         "queries to construct final tables for downstream use."
     )
-    agent = PromptAgent(model="tinker", max_memory_length=25, max_steps=spec["max_turns"])
-    env = Spider_Agent_Env(
-        env_config={
-            "init_args": {
-                "name": spec["container_name"],
-                "work_dir": "/workspace",
-                "network": spec["network"],
-            },
-            "image_name": spec["image"],
-        },
-        task_config={
-            "instance_id": spec["task_id"],
-            "instruction": instruction,
-            "config": [{"type": "copy_all_subfiles", "parameters": {"dirs": [str(public_input)]}}],
-        },
-        cache_dir=str(Path(spec["attempt_root"]) / "cache"),
-        mnt_dir=spec["workspace"],
-    )
-    agent.set_env_and_task(env)
+    if duckdb:
+        instruction = instruction.replace("Snowflake", "DuckDB")
+    options = {"max_tokens": spec["max_tokens"]} if duckdb else {}
+    agent = PromptAgent(model="tinker", max_memory_length=25, max_steps=spec["max_turns"], **options)
+    env = None
     try:
+        env = environment(
+            env_config={
+                "init_args": {
+                    "name": spec["container_name"],
+                    "work_dir": "/workspace",
+                    "network": spec["network"],
+                },
+                "image_name": spec["image"],
+            },
+            task_config={"instance_id": spec["task_id"], "instruction": instruction, "config": setup},
+            cache_dir=str(Path(spec["attempt_root"]) / "cache"),
+            mnt_dir=spec["workspace"],
+        )
+        agent.set_env_and_task(env)
+        if duckdb:
+            configure_spider_duckdb(agent, spec)
         done, result = agent.run()
         trajectory = agent.get_trajectory()
-        env.post_process()
+        if not duckdb:
+            env.post_process()
         Path(spec["result_file"]).write_text(
             json.dumps({"finished": done, "result": result, **trajectory}, default=str)
         )
@@ -227,6 +308,8 @@ def run_spider(spec: dict, root: Path):
         subprocess.run(
             ["docker", "rm", "-f", spec["container_name"]], capture_output=True, check=False
         )
+        if duckdb and env is not None:
+            env.docker_client.close()
 
 
 def run_swe(spec: dict, root: Path):
@@ -405,6 +488,8 @@ async def run_sdk(spec: dict, root: Path):
 
         from agents import set_default_openai_client, set_tracing_disabled
 
+        if spec["destination"] == "duckdb":
+            configure_codex_duckdb(upstream, spec)
         set_tracing_disabled(True)
         set_default_openai_client(
             AsyncOpenAI(
@@ -524,6 +609,13 @@ def run_shortlist(spec: dict) -> None:
         raise subprocess.CalledProcessError(code, command)
     if receipt is None:
         raise RuntimeError("shortlist harness did not report a result. Rebuild the shortlist image.")
+
+
+def configure_codex_duckdb(upstream, spec: dict) -> None:
+    upstream.prepare_destination = lambda *_: "elt_models"
+    upstream.get_destination = lambda _: types.SimpleNamespace(display_name="DuckDB")
+    upstream.TASK_INSTRUCTION = duckdb_sync_steps(upstream.TASK_INSTRUCTION) + duckdb_elt_instructions(spec)
+    upstream.ensure_container = lambda name, workspace: start_duckdb_host_solver(spec, name, workspace)
 
 
 def configure_claude_duckdb(upstream, spec: dict) -> None:

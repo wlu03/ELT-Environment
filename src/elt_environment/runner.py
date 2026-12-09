@@ -36,6 +36,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 AGENTS = ("spider", "swe", "openhands", "codex", "claude", *SHORTLIST_AGENTS)
 DUCKDB_SDK_AGENTS = frozenset({"claude", "openhands"})
 DUCKDB_RELAY_AGENTS = DUCKDB_SDK_AGENTS.union(SHORTLIST_AGENTS)
+DUCKDB_ARTIFACT_AGENTS = DUCKDB_RELAY_AGENTS.union(("codex", "spider"))
 IMAGES = {
     "spider": "elt_agent-image",
     "swe": "elt-swe",
@@ -159,8 +160,8 @@ def duckdb_storage_root(config: AgentConfig) -> Path:
 def validate_input(config: AgentConfig, task):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", task.task_id):
         raise ValueError("task id must be a single safe path component")
-    if config.agent == "spider" and task.destination != "snowflake":
-        raise ValueError("the original Spider tools support Snowflake only")
+    if config.agent == "spider" and task.destination not in {"snowflake", "duckdb"}:
+        raise ValueError("Spider supports DuckDB and Snowflake only")
     if config.agent in SHORTLIST_AGENTS and task.destination != "duckdb":
         raise ValueError(f"agent={config.agent} currently supports DuckDB only")
     if task.destination == "duckdb":
@@ -487,7 +488,7 @@ class AgentSession:
         return submission_artifact(
             self.workspace, self.snapshot,
             swe=self.config.agent == "swe", duckdb=self.task.destination == "duckdb",
-            sdk_agent=self.config.agent in DUCKDB_RELAY_AGENTS,
+            sdk_agent=self.config.agent in DUCKDB_ARTIFACT_AGENTS,
         )
 
     def duckdb_replay_receipt(self) -> dict:
