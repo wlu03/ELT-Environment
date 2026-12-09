@@ -9,33 +9,32 @@ Drives an OpenHands agent against ELT-Bench tasks using the
 [`openhands-sdk`](https://pypi.org/project/openhands-sdk/) Python SDK.
 Uses one Docker container per task, copies the selected destination's input
 bundle into the mount point, and resets that warehouse namespace before each
-run. The agent runs on the host with its workspace set
-to the mount dir — file-editing tools (`str_replace_editor` / `file_editor`)
-write locally (the changes appear in the container at `/workspace`), and a
-custom `container_bash` tool execs into the task container for
-terraform / dbt / python / psql work. The default `execute_bash` tool is
-NOT registered, so the agent cannot run commands on the host.
+run. The host connects to the OpenHands agent server in the task container.
+The terminal, file editor, grep, and glob tools work in its `/workspace`.
 
 ## Setup
 
+From the ELT-Environment repository root, install OpenHands in a separate
+worker environment. The SDK requires a newer Pydantic than the ELT scoring
+environment pins.
+
 ```bash
-conda create -n openhands_eltbench python=3.12 -y
-conda activate openhands_eltbench
-
-# Install openhands-sdk and openhands-tools at matching versions.
-# They are separate PyPI packages and MUST be the same version — tools 1.19.x
-# imports symbols (e.g. openhands.sdk.utils.path) that exist only in sdk 1.19.x.
-pip install -r requirements.txt
-
-# Auth — provider key consumed by LiteLLM. Either:
-export LLM_API_KEY=sk-ant-...
-# or one of these (checked as fallbacks):
-export ANTHROPIC_API_KEY=sk-ant-...
-export OPENAI_API_KEY=sk-...
+python3.12 -m venv .state/openhands-1.66.0
+.state/openhands-1.66.0/bin/python -m pip install -r agents/openhands/requirements.txt
+docker build -t elt-swe-openhands:1.66.0 agents/openhands/elt-swe-openhands
+docker build -t elt-openhands-duckdb:1.66.0 \
+  -f agents/openhands/elt-swe-openhands/DuckDB.Dockerfile agents/openhands/elt-swe-openhands
 ```
 
-If you upgrade later, upgrade both packages together (`pip install -U
-openhands-sdk openhands-tools`) — installing only one will break imports.
+The DuckDB image also needs the `elt-swe-duckdb` Terraform mirror image
+described in the [environment README](../../README.md). The generated-task
+and ELT-Bench DuckDB evaluation launchers select the versioned worker and image
+with `--agent openhands`. Give new evaluations a separate `--output` directory
+from results produced with older OpenHands versions.
+
+For standalone provider runs, set `LLM_API_KEY`, `ANTHROPIC_API_KEY`, or
+`OPENAI_API_KEY` for the selected model. Use the worker Python from the setup
+above to launch `agents/openhands/run.py`.
 
 Before first run, make sure the ELT-Bench setup is complete (Docker network
 `elt-docker_elt_network`, image `elt-swe`, Airbyte, and generated destination
@@ -44,14 +43,16 @@ inputs). See the top-level `../../README.md`.
 ## Run
 
 ```bash
+source .state/openhands-1.66.0/bin/activate
+
 # Snowflake
-python run.py --destination snowflake --model anthropic/claude-opus-4-7
+python agents/openhands/run.py --destination snowflake --model anthropic/claude-opus-4-7
 
 # Databricks, one task
-python run.py --destination databricks --only books
+python agents/openhands/run.py --destination databricks --only books
 
 # Redshift, rerun an existing result
-python run.py --destination redshift --only books --overwrite
+python agents/openhands/run.py --destination redshift --only books --overwrite
 ```
 
 The `--model` flag takes a LiteLLM-style `provider/model` string

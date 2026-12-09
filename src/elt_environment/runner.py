@@ -24,26 +24,32 @@ from pathlib import Path
 import yaml
 
 from elt_environment.bridge import Bridge
-from elt_environment.agent_worker import SWE_RUNTIME_FAILURES, SWE_STARTUP_FAILURES
+from elt_environment.agent_worker import (
+    DUCKDB_AGENTS, OPENHANDS_DUCKDB_IMAGE, OPENHANDS_RELEASE, SHORTLIST_AGENTS, SHORTLIST_IMAGE,
+    SWE_RUNTIME_FAILURES, SWE_STARTUP_FAILURES,
+)
 from elt_environment.duckdb_target import stage_duckdb_input, validate_duckdb_workspace
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-AGENTS = ("spider", "swe", "openhands", "codex", "claude")
+AGENTS = ("spider", "swe", "openhands", "codex", "claude", *SHORTLIST_AGENTS)
+DUCKDB_SDK_AGENTS = frozenset({"claude", "openhands"})
+DUCKDB_RELAY_AGENTS = DUCKDB_SDK_AGENTS.union(SHORTLIST_AGENTS)
 IMAGES = {
     "spider": "elt_agent-image",
     "swe": "elt-swe",
     "codex": "elt-swe",
     "claude": "elt-swe-claude",
-    "openhands": "elt-swe-openhands",
+    "openhands": f"elt-swe-openhands:{OPENHANDS_RELEASE}",
 }
 MODULES = {
     "spider": ("openai", "docker", "gymnasium", "pandas", "requests", "yaml"),
-    "swe": ("sweagent", "swerex", "litellm"),
-    "codex": ("agents", "openai"),
-    "claude": ("claude_agent_sdk",),
-    "openhands": ("openhands.sdk", "openhands.tools", "lmnr"),
+    "swe": ("sweagent", "swerex", "litellm", "yaml"),
+    "codex": ("agents", "openai", "yaml"),
+    "claude": ("claude_agent_sdk", "yaml"),
+    "openhands": ("openhands.sdk", "openhands.tools", "lmnr", "yaml"),
+    **dict.fromkeys(SHORTLIST_AGENTS, ()),  # Dependencies are in the toolchain image.
 }
 
 
@@ -77,7 +83,8 @@ class AgentConfig:
             raise ValueError("turn, token, context and timeout limits must be positive")
         if self.max_tokens >= self.context_length:
             raise ValueError("max_tokens must leave room for the prompt")
-        if self.agent in {"claude", "openhands"} and self.bridge_bind_host == "127.0.0.1":
+        local_relay = self.agent in DUCKDB_SDK_AGENTS and self.duckdb_control_port is not None
+        if self.agent in DUCKDB_SDK_AGENTS and self.bridge_bind_host == "127.0.0.1" and not local_relay:
             raise ValueError("container model calls require bridge_bind_host=0.0.0.0")
 
 
@@ -103,6 +110,8 @@ def preflight(config: AgentConfig, tasks=(), *, docker: bool = True):
     )
     if config.agent == "codex":
         code += "; from agents import Agent, Runner, ShellTool, ApplyPatchTool"
+    if config.agent == "claude":
+        code += "; from claude_agent_sdk import ClaudeAgentOptions; ClaudeAgentOptions(tools=['Bash'])"
     checked = subprocess.run(
         [config.python, "-c", code],
         capture_output=True,
@@ -132,6 +141,12 @@ def preflight(config: AgentConfig, tasks=(), *, docker: bool = True):
 
 
 def agent_image(config: AgentConfig, destination: str | None = None) -> str:
+    if config.agent in SHORTLIST_AGENTS:
+        return config.image or SHORTLIST_IMAGE
+    if destination == "duckdb" and config.agent == "openhands":
+        return config.image or OPENHANDS_DUCKDB_IMAGE
+    if destination == "duckdb" and config.agent == "claude":
+        return config.image or "elt-claude-duckdb"
     return config.image or ("elt-swe-duckdb" if destination == "duckdb" else IMAGES[config.agent])
 
 
@@ -149,9 +164,13 @@ def validate_input(config: AgentConfig, task):
         raise ValueError("task id must be a single safe path component")
     if config.agent == "spider" and task.destination != "snowflake":
         raise ValueError("the original Spider tools support Snowflake only")
+    if config.agent in SHORTLIST_AGENTS and task.destination != "duckdb":
+        raise ValueError(f"agent={config.agent} currently supports DuckDB only")
     if task.destination == "duckdb":
-        if config.agent != "swe":
-            raise ValueError("DuckDB development is supported with agent=swe")
+        if config.agent not in DUCKDB_AGENTS:
+            raise ValueError("DuckDB development requires " + ", ".join(f"agent={a}" for a in DUCKDB_AGENTS))
+        if config.agent in DUCKDB_SDK_AGENTS and not config.duckdb_control_port:
+            raise ValueError(f"{config.agent} DuckDB development requires the private control relay")
         duckdb_storage_root(config)
     source = Path(config.inputs_root).resolve() / task.task_id
     if source.is_symlink() or not source.is_dir():
@@ -279,25 +298,25 @@ def is_dbt_scaffold(root: Path, files: set[str]) -> bool:
     return True
 
 
-def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool):
+def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool, sdk_agent=False):
     snapshot = public_snapshot(workspace)
     added = snapshot.keys() - baseline.keys()
     allowed = set()
     project = None
-    if swe:
+    if swe or (duckdb and sdk_agent):
         allowed.update(
             path for path in added
-            if path in {"model.patch", ".user.yml"} or re.fullmatch(r"logs/dbt\.log(?:\.\d+)?", path)
+            if path == ".user.yml" or (swe and path == "model.patch") or re.fullmatch(r"logs/dbt\.log(?:\.\d+)?", path)
         )
     if duckdb:
         protected_roots = {Path(path).parts[0] for path in baseline} | {
             "elt", "schemas", "documentation", "logs",
         }
-        scratch_suffixes = {".sql", ".log", ".py", ".sh"} if swe else {".sql"}
+        scratch_suffixes = {".sql", ".log", ".py", ".sh"} if swe or sdk_agent else {".sql"}
         allowed.update(
             path for path in added
             if len(Path(path).parts) == 1 and (
-                Path(path).suffix in scratch_suffixes or (swe and path == ".terraform.lock.hcl")
+                Path(path).suffix in scratch_suffixes or ((swe or sdk_agent) and path == ".terraform.lock.hcl")
             )
         )
         projects = [
@@ -333,6 +352,7 @@ class AgentSession:
         self.log = None
         self.root = None
         self.container_name = None
+        self.model_relay_name = None
         self.duckdb_storage = None
         self.started = 0.0
         self.stopped = False
@@ -372,6 +392,8 @@ class AgentSession:
         await self.bridge.start()
         attempt_id = "tinker-" + uuid.uuid4().hex[:16]
         self.container_name = attempt_id + "-" + self.task.task_id
+        if self.config.agent in DUCKDB_RELAY_AGENTS and self.task.destination == "duckdb":
+            self.model_relay_name = attempt_id + "-model"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             openhands_port = sock.getsockname()[1]
@@ -382,6 +404,8 @@ class AgentSession:
             "attempt_id": attempt_id,
             "attempt_root": str(self.root),
             "container_name": self.container_name,
+            "model_relay_name": self.model_relay_name,
+            "model_bridge_port": self.bridge.port,
             "workspace": str(self.workspace),
             "result_file": str(self.root / "result.json"),
             "openhands_port": openhands_port,
@@ -441,8 +465,8 @@ class AgentSession:
                 pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
 
-    def _swe_status(self, field: str) -> str | None:
-        if self.config.agent != "swe" or self.root is None:
+    def _worker_status(self, field: str) -> str | None:
+        if self.root is None:
             return None
         try:
             data = json.loads((self.root / "result.json").read_text())
@@ -451,16 +475,27 @@ class AgentSession:
         value = data.get(field) if isinstance(data, dict) else None
         return value if isinstance(value, str) else None
 
+    def _swe_status(self, field: str) -> str | None:
+        return self._worker_status(field) if self.config.agent == "swe" else None
+
     def swe_exit_status(self) -> str | None:
         status = self._swe_status("exit_status")
         if status and re.fullmatch(r"[a-z_]{1,40}|submitted \([a-z_]{1,40}\)", status):
             return status
         return None
 
+    def shortlist_exit_status(self) -> str | None:
+        if self.config.agent in SHORTLIST_AGENTS:
+            status = self._worker_status("exit_status")
+            if status and re.fullmatch(r"[A-Za-z_]{1,40}", status):
+                return status
+        return None
+
     def artifact(self):
         return submission_artifact(
             self.workspace, self.snapshot,
             swe=self.config.agent == "swe", duckdb=self.task.destination == "duckdb",
+            sdk_agent=self.config.agent in DUCKDB_RELAY_AGENTS,
         )
 
     def duckdb_replay_receipt(self) -> dict:
@@ -492,13 +527,13 @@ class AgentSession:
                 await self.done
             except ProcessLookupError:
                 pass
-        if self.container_name:
+        for container_name in filter(None, (self.container_name, self.model_relay_name)):
             # The upstream finally block may not run after cancellation.
             process = await asyncio.create_subprocess_exec(
                 "docker",
                 "rm",
                 "-f",
-                self.container_name,
+                container_name,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -516,7 +551,7 @@ class AgentSession:
                     "ps",
                     "-q",
                     "--filter",
-                    f"name=^{self.container_name}$",
+                    f"name=^{container_name}$",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                 )

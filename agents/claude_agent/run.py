@@ -563,6 +563,7 @@ async def _run_task_body(
     options = ClaudeAgentOptions(
         system_prompt=system_prompt,
         cwd=str(out_dir.resolve()),
+        tools=ALLOWED_TOOLS,
         allowed_tools=ALLOWED_TOOLS,
         disallowed_tools=DISALLOWED_TOOLS,
         strict_mcp_config=True,

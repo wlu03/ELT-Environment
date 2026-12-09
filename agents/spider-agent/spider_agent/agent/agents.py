@@ -230,7 +230,6 @@ class PromptAgent:
                 obs = "Failed to parse action from your response, make sure you provide a valid action."
             else:
                 logger.info("Step %d: %s; total cost: %.2f", step_idx + 1, action, total_cost)
-                obs, done = self.env.step(action)
 
                 if last_action is not None and last_action == action:
                     if repeat_action:

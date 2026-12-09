@@ -109,7 +109,7 @@ logger.addHandler(_std)
 
 # ---------- constants ----------
 
-IMAGE_NAME = "elt-swe-openhands"
+IMAGE_NAME = "elt-swe-openhands:1.66.0"
 NETWORK_NAME = "elt-docker_elt_network"
 CONTAINER_WORKDIR = "/workspace"
 AGENT_SERVER_PORT = 18000  # host port; 8000 is taken by airbyte-abctl-control-plane

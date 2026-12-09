@@ -1,4 +1,4 @@
-"""Launch a vendored agent in its own interpreter, changing model transport only.
+"""Launch an agent in the attempt's workspace with its scoped model transport.
 
 Run by runner.py; not imported into the training process. Provider keys here
 are per-attempt gateway tokens, never Tinker or commercial provider keys.
@@ -10,6 +10,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ import time
 import types
 import urllib.request
 from pathlib import Path
+from tempfile import TemporaryFile
 
 FOLDERS = {
     "spider": "spider-agent",
@@ -35,10 +37,81 @@ SWE_STARTUP_FAILURES = frozenset({
 SWE_SHELL_RECOVERY_FAILED = "swe_shell_recovery_failed"
 SWE_TOOL_STATE_FAILED = "swe_tool_state_failed"
 SWE_RUNTIME_FAILURES = frozenset({SWE_SHELL_RECOVERY_FAILED, SWE_TOOL_STATE_FAILED})
+PRIVATE_SDK_DOCKER_FLAGS = ("--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only")
+SHORTLIST_AGENTS = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents")
+DUCKDB_AGENTS = ("swe", "openhands", "claude", *SHORTLIST_AGENTS)
+SHORTLIST_IMAGE = "elt-duckdb-shortlist:20261208"
+SHORTLIST_RESULT_PREFIX = "ELT_HARNESS_RESULT "
+OPENHANDS_RELEASE = "1.66.0"
+OPENHANDS_DUCKDB_IMAGE = f"elt-openhands-duckdb:{OPENHANDS_RELEASE}"
 
+
+DUCKDB_INSTRUCTIONS = """
+
+For this DuckDB task, use duckdb.config from /workspace/config.yaml for the Airbyte
+destination definition UUID, destination_path, and schema. Airbyte writes to
+the /local/... path from config.yaml. Use /duckdb/warehouse.duckdb for solver
+queries and dbt. With Airbyte provider
+0.6.5, use airbyte_destination_custom and JSON-encode the destination_path and
+schema in its configuration. Set the connection
+namespace to the destination, use the original stream names, and run one sync
+at a time. After triggering a sync, poll that job's ID at GET /jobs/<jobId>
+on the configured Airbyte API until it finishes. Job statuses are lowercase,
+such as succeeded or failed. Resolve failures before starting the next sync.
+Use check_job_status.py only after every connection has been triggered, since
+it checks all connections in Terraform state, including unstarted ones.
+Wait for all syncs to finish before opening dbt.
+Use the assigned connector definition_id from config.yaml on every source,
+including typed File resources. For Flat Files, keep the supplied URL, table
+name, and format. The scoped gateway will reject other endpoints or IDs.
+For PostgreSQL, pass ssl_mode, tunnel_method, and replication_method from
+postgres.config into the Terraform source configuration. The local fixtures
+use plaintext without a tunnel. The pinned Airbyte API requires tunnel_method
+and replication_method even though the Terraform provider lists them as optional.
+Set ssl_mode explicitly so stream discovery does not try to use SSL.
+For an S3 source, pass the access key, secret key, and endpoint from config.yaml
+to the connector. These local fixtures still require the configured credentials.
+The connector writes <schema>._airbyte_raw_<stream> with a JSON _airbyte_data
+column. Extract and cast source fields from that JSON in your models or staging
+queries. The loader and dbt share the same file at /duckdb/warehouse.duckdb.
+Keep the dbt project in /workspace/elt or in a new directory directly under
+/workspace. Set profile: elt_environment in dbt_project.yml and pass
+--profiles-dir /workspace to dbt. The installed profile writes to elt_models.
+To create a starter project without interactive profile setup, run
+`dbt init <name> --skip-profile-setup`. Leave one project with your actual models.
+"""
+
+SHORTLIST_TASK = """Build and execute the ELT pipeline for this task in /workspace.
+Read /workspace/config.yaml, the supplied documentation, data_model.yaml,
+and the relevant source schemas. Keep all supplied files unchanged.
+
+1. Extract and load with Airbyte Terraform. Initialize the provider using the
+   supplied project under /workspace/elt. Add source, destination, and connection
+   resources there using values from config.yaml, not the examples. Configure the
+   required streams and their sync modes. Apply, get the new connection IDs from
+   Terraform state, and trigger and verify the syncs with the scoped Airbyte API.
+2. Build the dbt project and the SQL models described in data_model.yaml. Use the
+   loaded tables and the supplied source schemas. Execute dbt run and verify the
+   required final tables in DuckDB. Fix any errors and leave the pipeline files.
+
+Report briefly what you completed or what blocked progress. The evaluator uses
+the files you leave in the workspace, not the final text.
+"""
 
 class SWEStartupError(RuntimeError):
     pass
+
+
+def duckdb_sync_steps(prompt: str) -> str:
+    steps = {
+        "7": "7. Trigger one Airbyte sync at a time. For the request, see /workspace/documentation/trigger_job.md "
+             "and use the URLs and credentials from config.yaml. Poll its returned job ID at GET /jobs/<jobId> "
+             "until it finishes. Require success before triggering the next sync.",
+        "8": "8. If a job fails, diagnose and fix it before starting another. Run the optional bulk status "
+             "checker only after every connection has been triggered. Start dbt only after all syncs succeed.",
+    }
+    return re.sub(r"(?m)^([ \t]*)([78])\. (?:Trigger|Monitor)[^\n]*",
+                  lambda match: match[1] + steps[match[2]], prompt)
 
 
 def write_swe_status(spec: dict, **status) -> None:
@@ -179,30 +252,8 @@ def run_swe(spec: dict, root: Path):
     docker_args = ["--network", spec["network"], "-v", spec["workspace"] + ":/workspace"]
     if duckdb:
         docker_args.extend(["-v", spec["duckdb_storage"] + ":/duckdb"])
-        config["agent"]["templates"]["instance_template"] += """
-
-For this DuckDB task, use duckdb.config from /workspace/config.yaml for the Airbyte
-destination definition UUID, destination_path, and schema. Airbyte writes to
-the /local/... path from config.yaml. Use /duckdb/warehouse.duckdb for solver
-queries and dbt. With Airbyte provider
-0.6.5, use airbyte_destination_custom and JSON-encode the destination_path and
-schema in its configuration. Set the connection
-namespace to the destination, use the original stream names, and run one sync
-at a time. Wait for each sync to finish before starting the next or opening dbt.
-Use the assigned connector definition_id from config.yaml on every source,
-including typed File resources. For Flat Files, keep the supplied URL, table
-name, and format. The scoped gateway will reject other endpoints or IDs.
-For an S3 source, pass the access key, secret key, and endpoint from config.yaml
-to the connector. These local fixtures still require the configured credentials.
-The connector writes <schema>._airbyte_raw_<stream> with a JSON _airbyte_data
-column. Extract and cast source fields from that JSON in your models or staging
-queries. The loader and dbt share the same file at /duckdb/warehouse.duckdb.
-Keep the dbt project in /workspace/elt or in a new directory directly under
-/workspace. Set profile: elt_environment in dbt_project.yml and pass
---profiles-dir /workspace to dbt. The installed profile writes to elt_models.
-To create a starter project without interactive profile setup, run
-`dbt init <name> --skip-profile-setup`. Leave one project with your actual models.
-"""
+        templates = config["agent"]["templates"]
+        templates["instance_template"] = duckdb_sync_steps(templates["instance_template"]) + DUCKDB_INSTRUCTIONS
         if spec.get("agent_feedback"):
             config["agent"]["templates"]["instance_template"] += """
 After applying Terraform, run python /workspace/check_streams.py to check whether
@@ -351,6 +402,12 @@ async def run_sdk(spec: dict, root: Path):
     upstream = load(root / FOLDERS[agent] / "run.py")
     upstream.IMAGE_NAME = spec["image"]
     upstream.NETWORK_NAME = spec["network"]
+    if spec["destination"] != "duckdb":
+        # Namespace setup belongs to the coordinator. A failure must not
+        # become a scored attempt, even if a historical runner would catch it.
+        task_dir = Path(spec["inputs_root"]) / spec["task_id"]
+        namespace = upstream.prepare_destination(spec["destination"], task_dir, None)
+        upstream.prepare_destination = lambda *_: namespace
     model = "tinker"
     if agent == "codex":
         from openai import AsyncOpenAI
@@ -368,18 +425,27 @@ async def run_sdk(spec: dict, root: Path):
             use_for_tracing=False,
         )
     elif agent == "claude":
-        os.environ["ANTHROPIC_BASE_URL"] = spec["container_url"].removesuffix("/v1")
+        model_url = spec["container_url"]
+        if spec["destination"] == "duckdb":
+            configure_claude_duckdb(upstream, spec)
+            model_url = "http://elt-model:7802/v1"
+        os.environ["ANTHROPIC_BASE_URL"] = model_url.removesuffix("/v1")
         os.environ["ANTHROPIC_API_KEY"] = spec["token"]
         os.environ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
         model = "claude-sonnet-4-5"
     else:
         original_llm = upstream.LLM
+        model_url = spec["container_url"]
+        if spec["destination"] == "duckdb":
+            configure_openhands_duckdb(upstream, spec)
+            model_url = "http://elt-model:7802/v1"
+        else:
+            upstream.AGENT_SERVER_PORT = spec["openhands_port"]
 
         def llm(**kwargs):
-            return original_llm(**kwargs, base_url=spec["container_url"])
+            return original_llm(**kwargs, base_url=model_url)
 
         upstream.LLM = llm
-        upstream.AGENT_SERVER_PORT = spec["openhands_port"]
         model = "openai/gpt-4.1"
     out_dir = Path(spec["workspace"])
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -406,6 +472,130 @@ async def run_sdk(spec: dict, root: Path):
         raise RuntimeError("vendored SDK reported an unsuccessful session")
 
 
+def start_duckdb_model_relay(spec: dict) -> None:
+    relay = spec["model_relay_name"]
+    subprocess.run([
+        "docker", "run", "--rm", "--detach", "--pull=never", "--name", relay,
+        "--network", "bridge", *PRIVATE_SDK_DOCKER_FLAGS, "--pids-limit=64", "--memory=128m",
+        "--entrypoint", "python", spec["image"], "/opt/elt/model_relay.py", str(spec["model_bridge_port"]),
+    ], capture_output=True, check=True, timeout=45)
+    subprocess.run([
+        "docker", "network", "connect", "--alias", "elt-model", spec["network"], relay,
+    ], capture_output=True, check=True, timeout=30)
+
+
+def run_shortlist(spec: dict) -> None:
+    """Run an unmodified agent loop inside the existing private DuckDB runtime."""
+    if spec["destination"] != "duckdb":
+        raise ValueError("the shortlist workers require a DuckDB task")
+    network = subprocess.check_output(
+        ["docker", "network", "inspect", "--format", "{{.Internal}}", spec["network"]],
+        text=True, timeout=20,
+    ).strip()
+    if network != "true":
+        raise ValueError("the shortlist workers require the private solver network")
+    workspace = Path(spec["workspace"])
+    source = Path(spec["inputs_root"]) / spec["task_id"]
+    shutil.copytree(source, workspace, ignore=shutil.ignore_patterns("*_credential.json"))
+    start_duckdb_model_relay(spec)
+    prompt = SHORTLIST_TASK + DUCKDB_INSTRUCTIONS
+    if spec.get("agent_feedback"):
+        prompt += "\nAfter applying Terraform, run python /workspace/check_streams.py.\n"
+    command = [
+        "docker", "run", "--rm", "-i", "--pull=never", "--name", spec["container_name"],
+        "--network", spec["network"], "--network-alias", "elt-solver", *PRIVATE_SDK_DOCKER_FLAGS,
+        "--pids-limit=256", "--memory=4g", "--cpus=2",
+        "--tmpfs", "/tmp:rw,exec,nosuid,size=768m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
+        "-v", f"{workspace}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
+        "-w", "/workspace", "-e", "ELT_BRIDGE_TOKEN",
+        "--entrypoint", "/opt/elt/harness-python/bin/python", spec["image"], "/opt/elt/run_harness.py",
+    ]
+    settings = {key: spec[key] for key in ("agent", "max_turns", "context_length", "max_tokens")}
+    receipt = None
+    with TemporaryFile(mode="w+t", encoding="utf-8") as request:
+        json.dump({**settings, "prompt": prompt}, request)
+        request.seek(0)
+        with subprocess.Popen(
+            command, env={**os.environ, "ELT_BRIDGE_TOKEN": spec["token"]}, stdin=request,
+            stdout=subprocess.PIPE, text=True, errors="replace",
+        ) as process:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                if line.startswith(SHORTLIST_RESULT_PREFIX):
+                    receipt = line.removeprefix(SHORTLIST_RESULT_PREFIX)
+            code = process.wait()
+    if receipt is not None:
+        result = json.loads(receipt)
+        if (not isinstance(result, dict) or not isinstance(result.get("finished"), bool)
+                or not isinstance(result.get("exit_status"), str)):
+            raise RuntimeError("invalid shortlist harness result")
+        Path(spec["result_file"]).write_text(json.dumps({
+            "agent": spec["agent"], "finished": code == 0 and result["finished"],
+            "exit_status": result["exit_status"],
+        }))
+    if code:
+        raise subprocess.CalledProcessError(code, command)
+    if receipt is None:
+        raise RuntimeError("shortlist harness did not report a result. Rebuild the shortlist image.")
+
+
+def configure_claude_duckdb(upstream, spec: dict) -> None:
+    upstream.prepare_destination = lambda *_: "elt_models"
+    upstream.get_destination = lambda _: types.SimpleNamespace(display_name="DuckDB")
+    task = duckdb_sync_steps(upstream.TASK_INSTRUCTION)
+    task = re.sub(r" When you need to connect to Databricks,.*?required configuration details\.", "", task)
+    upstream.TASK_INSTRUCTION = task + DUCKDB_INSTRUCTIONS.replace(
+        "in /workspace/elt or in a new directory directly under\n/workspace", "under /workspace/elt",
+    )
+
+    def start_container(name, workspace):
+        start_duckdb_model_relay(spec)
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": "/tmp/claude"}
+        subprocess.run([
+            "docker", "run", "--rm", "--detach", "--pull=never", "--name", name,
+            "--network", spec["network"], "--network-alias", "elt-solver", *PRIVATE_SDK_DOCKER_FLAGS,
+            "--pids-limit=256", "--memory=4g", "--cpus=2",
+            "--tmpfs", "/tmp:rw,exec,nosuid,size=512m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
+            "-v", f"{workspace.resolve()}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
+            "-w", "/workspace", "-e", "ANTHROPIC_API_KEY", "-e", "ANTHROPIC_BASE_URL",
+            "-e", "CLAUDE_CONFIG_DIR",
+            *(arg for key, value in upstream.CONTAINER_ENV_FIXED.items() for arg in ("-e", f"{key}={value}")),
+            "--entrypoint", "sleep", spec["image"], "infinity",
+        ], env=env, capture_output=True, check=True, timeout=45)
+
+    upstream.ensure_container = start_container
+
+
+def configure_openhands_duckdb(upstream, spec: dict) -> None:
+    upstream.AGENT_SERVER_PORT = spec["duckdb_control_port"]
+    upstream.prepare_destination = lambda *_: "elt_models"
+    upstream.get_destination = lambda _: types.SimpleNamespace(display_name="DuckDB")
+    upstream.TASK_INSTRUCTION = duckdb_sync_steps(upstream.TASK_INSTRUCTION) + DUCKDB_INSTRUCTIONS
+
+    def start_container(name, workspace, port, session_key, env_extra=None):
+        start_duckdb_model_relay(spec)
+        image = spec["image"]
+        network = spec["network"]
+        credentials = {"SESSION_API_KEY": session_key, **(env_extra or {})}
+        ephemeral_env = {**os.environ, **credentials}
+        env_flags = [arg for key in credentials for arg in ("-e", key)]
+        subprocess.run([
+            "docker", "run", "--rm", "--detach", "--pull=never", "--name", name,
+            "--network", network, "--network-alias", "elt-solver", *PRIVATE_SDK_DOCKER_FLAGS,
+            "--pids-limit=256", "--memory=4g", "--cpus=2",
+            "--tmpfs", "/tmp:rw,exec,nosuid,size=512m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
+            "-v", f"{workspace.resolve()}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
+            "-w", "/workspace", *env_flags,
+            "-e", "OH_CONVERSATIONS_PATH=/tmp/openhands/conversations",
+            "-e", "OH_BASH_EVENTS_DIR=/tmp/openhands/bash_events",
+            "--entrypoint", "python", image,
+            "-m", "openhands.agent_server", "--host", "0.0.0.0", "--port", "8000",
+        ], env=ephemeral_env, capture_output=True, check=True, timeout=45)
+        upstream._wait_for_agent_server(f"http://127.0.0.1:{port}/", upstream.AGENT_SERVER_READY_TIMEOUT_SEC)
+
+    upstream.ensure_container = start_container
+
+
 def main():
     spec = json.loads(Path(sys.argv[1]).read_text())
     root = Path(spec["agents_root"])
@@ -422,6 +612,8 @@ def main():
         run_spider(spec, root)
     elif spec["agent"] == "swe":
         run_swe(spec, root)
+    elif spec["agent"] in SHORTLIST_AGENTS:
+        run_shortlist(spec)
     else:
         asyncio.run(run_sdk(spec, root))
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from tinker_cookbook import renderers
@@ -84,6 +84,15 @@ class Request:
     messages: list
     tools: list
     native_tools: set[str]
+    _anthropic_tool_prefix: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def anthropic_tool_id(self, index: int) -> str:
+        # Renderer IDs can restart each turn. Claude Code keys history by ID.
+        if self._anthropic_tool_prefix is None:
+            self._anthropic_tool_prefix = identifier("toolu")
+        return f"{self._anthropic_tool_prefix}_{index}"
 
     def render(self, renderer):
         messages = list(self.messages)
@@ -245,11 +254,19 @@ def parse_request(protocol: str, body: dict) -> Request:
     return Request(protocol, body, messages, specs, native)
 
 
-def completion(request: Request, message: dict, input_tokens: int, output_tokens: int) -> dict:
+def completion(request: Request, message: dict, input_tokens: int, output_tokens: int, *,
+               default_terminal_timeout_s: int | None = None) -> dict:
     content = renderers.get_text_content(message)
     calls = [tc.model_dump() for tc in message.get("tool_calls", [])]
     for tc in calls:
-        tc["id"] = tc["id"] or identifier("call")
+        if request.protocol != "messages":
+            tc["id"] = tc["id"] or identifier("call")
+        fn = tc["function"]
+        if default_terminal_timeout_s is not None and fn["name"] == "terminal":
+            arguments = json.loads(fn["arguments"])
+            if isinstance(arguments, dict) and arguments.get("timeout") is None:
+                arguments["timeout"] = default_terminal_timeout_s
+                fn["arguments"] = json.dumps(arguments)
     model = request.body.get("model", "tinker")
     if request.protocol == "chat":
         reply = {"role": "assistant", "content": content or None}
@@ -274,11 +291,11 @@ def completion(request: Request, message: dict, input_tokens: int, output_tokens
         blocks.extend(
             {
                 "type": "tool_use",
-                "id": tc["id"],
+                "id": request.anthropic_tool_id(index),
                 "name": tc["function"]["name"],
                 "input": json.loads(tc["function"]["arguments"]),
             }
-            for tc in calls
+            for index, tc in enumerate(calls)
         )
         return {
             "id": identifier("msg"),

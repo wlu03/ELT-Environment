@@ -1,0 +1,9 @@
+**
+!harnesses/
+!harnesses/package.json
+!harnesses/package-lock.json
+!harnesses/requirements.txt
+!harnesses/run.py
+!openhands/
+!openhands/elt-swe-openhands/
+!openhands/elt-swe-openhands/model_relay.py

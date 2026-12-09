@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 AGENTS_DIR = Path(__file__).resolve().parents[1]
@@ -127,6 +128,19 @@ class RunnerAbortsBeforeSessionTest(unittest.TestCase):
         self._assert_runner_fails_closed(
             AGENTS_DIR / "codex_agent" / "run.py", "elt_bench_codex_runner"
         )
+
+    def test_codex_patch_uses_the_workspace_relative_path(self):
+        self._import_or_skip("agents")
+        runner = load_module(AGENTS_DIR / "codex_agent/run.py", "elt_codex_path_test")
+        editor = runner.ContainerApplyPatchEditor("not-a-real-container")
+        with mock.patch.object(editor, "_write", new_callable=mock.AsyncMock) as write:
+            result = asyncio.run(editor.create_file(SimpleNamespace(path="elt/model.sql", diff="+select 42\n")))
+            self.assertEqual(result.status, "completed", result.output)
+            write.assert_awaited_once_with("/workspace/elt/model.sql", "select 42")
+            write.reset_mock()
+            result = asyncio.run(editor.create_file(SimpleNamespace(path="/outside/model.sql", diff="+select 42\n")))
+            self.assertEqual(result.status, "failed")
+            write.assert_not_awaited()
 
     def test_claude_runner_aborts_before_session(self):
         self._import_or_skip("claude_agent_sdk")

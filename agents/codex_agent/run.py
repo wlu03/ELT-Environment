@@ -35,6 +35,7 @@ import datetime
 import json
 import logging
 import os
+import posixpath
 import shlex
 import shutil
 import subprocess
@@ -238,14 +239,12 @@ async def _docker_exec(
 
 # ---------- Codex-native tools (closed over the per-task container) ----------
 
-def _enforce_workspace(path: str) -> str | None:
-    """Return None if `path` resolves under /workspace, else an error message."""
-    if not path.startswith("/"):
-        return f"path must be absolute, got: {path}"
-    real = os.path.normpath(path)
-    if real != CONTAINER_WORKDIR and not real.startswith(CONTAINER_WORKDIR + "/"):
-        return f"path must be under {CONTAINER_WORKDIR}, got: {path}"
-    return None
+def _workspace_patch_path(path: str) -> str:
+    """Resolve the SDK's relative or absolute path inside the container workspace."""
+    normalized = posixpath.normpath(posixpath.join(CONTAINER_WORKDIR, path))
+    if not normalized.startswith(CONTAINER_WORKDIR + "/"):
+        raise ValueError(f"file path must be under {CONTAINER_WORKDIR}, got: {path}")
+    return normalized
 
 
 def make_shell_tool(container_name: str) -> ShellTool:
@@ -345,47 +344,38 @@ class ContainerApplyPatchEditor:
             raise RuntimeError(f"mv {src} -> {dst} failed (rc={rc}): {err.strip()}")
 
     async def create_file(self, op: ApplyPatchOperation) -> ApplyPatchResult:
-        bad = _enforce_workspace(op.path)
-        if bad:
-            return ApplyPatchResult(status="failed", output=bad)
         try:
+            path = _workspace_patch_path(op.path)
             text = apply_diff("", op.diff or "", mode="create")
-            await self._write(op.path, text)
+            await self._write(path, text)
         except Exception as e:
             return ApplyPatchResult(status="failed", output=f"create_file failed: {e}")
-        return ApplyPatchResult(status="completed", output=f"created {op.path}")
+        return ApplyPatchResult(status="completed", output=f"created {path}")
 
     async def update_file(self, op: ApplyPatchOperation) -> ApplyPatchResult:
-        bad = _enforce_workspace(op.path)
-        if bad:
-            return ApplyPatchResult(status="failed", output=bad)
-        if op.move_to is not None:
-            bad = _enforce_workspace(op.move_to)
-            if bad:
-                return ApplyPatchResult(status="failed", output=bad)
         try:
-            existing = await self._read(op.path)
+            path = _workspace_patch_path(op.path)
+            move_to = _workspace_patch_path(op.move_to) if op.move_to is not None else None
+            existing = await self._read(path)
             new_text = apply_diff(existing, op.diff or "")
-            await self._write(op.path, new_text)
-            if op.move_to and op.move_to != op.path:
-                await self._move(op.path, op.move_to)
+            await self._write(path, new_text)
+            if move_to is not None and move_to != path:
+                await self._move(path, move_to)
                 return ApplyPatchResult(
                     status="completed",
-                    output=f"updated and moved {op.path} -> {op.move_to}",
+                    output=f"updated and moved {path} -> {move_to}",
                 )
         except Exception as e:
             return ApplyPatchResult(status="failed", output=f"update_file failed: {e}")
-        return ApplyPatchResult(status="completed", output=f"updated {op.path}")
+        return ApplyPatchResult(status="completed", output=f"updated {path}")
 
     async def delete_file(self, op: ApplyPatchOperation) -> ApplyPatchResult:
-        bad = _enforce_workspace(op.path)
-        if bad:
-            return ApplyPatchResult(status="failed", output=bad)
         try:
-            await self._delete(op.path)
+            path = _workspace_patch_path(op.path)
+            await self._delete(path)
         except Exception as e:
             return ApplyPatchResult(status="failed", output=f"delete_file failed: {e}")
-        return ApplyPatchResult(status="completed", output=f"deleted {op.path}")
+        return ApplyPatchResult(status="completed", output=f"deleted {path}")
 
 
 def make_apply_patch_tool(container_name: str) -> ApplyPatchTool:
