@@ -129,7 +129,6 @@ class EltEnv(Env):
         with logtree.scope_header("Policy Response"):
             logtree.log_formatter(ConversationFormatter(messages=[message]))
         if message.get("unparsed_tool_calls") or not termination.is_clean:
-            # Older Cookbook releases omit sampled stop reasons from step().
             if stop_reason is None and len(action) >= self.agent.max_tokens:
                 return await self._grade_workspace(budget=True, truncated=True)
             return await self._handle_format_error()
@@ -197,8 +196,6 @@ class EltEnv(Env):
         if self.format_retries:
             metrics["format_retries"] = float(self.format_retries)
         try:
-            # Stop the solver before collecting files. An incomplete model turn
-            # has not been sent to the tool executor.
             await self.session.stop_worker()
             if self.agent.agent == "swe" and (status := self.session.swe_exit_status()):
                 metrics[f"solver_exit_status/{status}"] = 1.0
@@ -215,8 +212,6 @@ class EltEnv(Env):
             try:
                 outcome = await asyncio.shield(grading)
             except asyncio.CancelledError:
-                # A grader thread cannot be cancelled. Keep the runtime lease
-                # until it returns before allowing another warehouse reset.
                 await grading
                 raise
             reward = require_tinker_reward(outcome)

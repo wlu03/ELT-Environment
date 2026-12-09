@@ -79,7 +79,6 @@ class ClaudeBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         observation, _, reason = await self.exchange(history, [])
         self.assertEqual(reason, "end_turn")
-        # Match the generated tool results to the preceding calls by ID, as SDKs do.
         calls_by_id = {}
         received = []
         for message in observation:

@@ -138,7 +138,6 @@ def prepare_sources(root: Path, release: Path, config: dict, manifest: dict, tas
         services.pop("elt-postgres")
     if "mongodb" in config:
         mongo = services["elt-mongodb"]
-        # The fixture shares the Docker VM with Airbyte's replication workers.
         mongo["command"].extend([
             "--wiredTigerCacheSizeGB", "0.75", "--setParameter", "tcmallocReleaseRate=33554432",
         ])
@@ -239,7 +238,6 @@ def stage_task(task, release, inputs, config):
 def run_task(task, database, database_names, api_archive, client, credentials, url, output, smoke,
              bench_runtime, row_count, label, agent="swe"):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # The largest published fixtures exceed a fixed 25-minute sync budget.
     sync_timeout = max(1500, 600 + row_count // 10_000)
     with tempfile.TemporaryDirectory(prefix="elt-bench100-") as temporary:
         root = Path(temporary)

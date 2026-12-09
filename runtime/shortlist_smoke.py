@@ -39,7 +39,6 @@ def inputs(directory: Path):
     (public / "schemas").mkdir()
     (public / "elt/main.tf").write_text("# Fixture seed\n")
     (public / "data_model.yaml").write_text("{}\n")
-    # JSON is valid YAML. These dummy credentials are never sent anywhere.
     (public / "config.yaml").write_text(json.dumps({
         "duckdb": {"config": {"definition_id": str(uuid4()), "schema": "main"}},
         "Airbyte": {"config": {"workspace_id": str(uuid4()), "server_url": "http://elt-egress:7801/",
@@ -58,7 +57,7 @@ def action(request, command: str, call_id: str = "fixture-call"):
                 "timeout": 30000, "max_output_tokens": 2048}
         properties = tool["parameters"].get("properties", {})
         if name != "shell":
-            args.pop("timeout")  # The same tool field can use seconds instead of milliseconds.
+            args.pop("timeout")
         return call(name, {key: value for key, value in args.items() if key in properties}, call_id)
     return None
 
