@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
@@ -15,6 +16,7 @@ import yaml
 from task_fixtures import write_bundle
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
+from elt_environment.agent_worker import configure_claude_duckdb
 from elt_environment.duckdb_grader import (
     DbtReplayError, invalid_s3_stream, missing_required_streams, run_dbt, settle_jobs,
     stage_submission,
@@ -97,6 +99,10 @@ class AirbyteRetryTests(unittest.TestCase):
 
 
 class DuckDBTargetTests(unittest.TestCase):
+    def test_openhands_duckdb_image_matches_the_versioned_worker(self):
+        self.assertEqual(agent_image(AgentConfig(agent="openhands"), "duckdb"), "elt-openhands-duckdb:1.19.1")
+        self.assertEqual(agent_image(AgentConfig(agent="openhands", image="custom"), "duckdb"), "custom")
+
     def test_benchmark_replay_waits_for_another_sync_between_retries(self):
         client = Mock()
         client.request.side_effect = [{"data": [{"jobId": 12}]}] + [{"data": []}] * 3
@@ -258,6 +264,14 @@ class DuckDBTargetTests(unittest.TestCase):
             config = AgentConfig(agent="swe", inputs_root=str(root / "public"), duckdb_local_root=str(root))
             validate_input(config, task)
             self.assertEqual(agent_image(config, task.destination), "elt-swe-duckdb")
+            claude = AgentConfig(agent="claude", inputs_root=str(root / "public"),
+                                 duckdb_local_root=str(root), duckdb_control_port=12345)
+            claude.validate()
+            validate_input(claude, task)
+            self.assertEqual(agent_image(claude, task.destination), "elt-claude-duckdb")
+            with self.assertRaisesRegex(ValueError, "private control relay"):
+                validate_input(AgentConfig(agent="claude", inputs_root=str(root / "public"),
+                                           duckdb_local_root=str(root)), task)
             with self.assertRaisesRegex(ValueError, "duckdb_local_root"):
                 validate_input(AgentConfig(agent="swe", inputs_root=str(root / "public")), task)
             with self.assertRaisesRegex(ValueError, "agent=swe"):
@@ -266,6 +280,32 @@ class DuckDBTargetTests(unittest.TestCase):
             settings.write_text(settings.read_text().replace(WORKSPACE, "development-template"))
             with self.assertRaisesRegex(ValueError, "scoped Airbyte development workspace"):
                 validate_input(config, task)
+
+    def test_claude_duckdb_uses_the_scoped_relay_and_attempt_mounts(self):
+        upstream = SimpleNamespace(
+            TASK_INSTRUCTION=("7. Trigger Sync Jobs with a delay. Do NOT wait for a job.\n"
+                              "Set up dbt. When you need to connect to Databricks, use OAuth. "
+                              "See databricks_authentication.md for the required configuration details."),
+            CONTAINER_ENV_FIXED={"DISABLE_TELEMETRY": "1"},
+        )
+        spec = {"model_relay_name": "attempt-model", "model_bridge_port": 8800,
+                "image": "elt-claude-duckdb", "network": "private-solver", "duckdb_storage": "/test/duckdb"}
+        configure_claude_duckdb(upstream, spec)
+        self.assertIn("Do NOT wait", upstream.TASK_INSTRUCTION)
+        self.assertNotIn("databricks_authentication.md", upstream.TASK_INSTRUCTION)
+        self.assertIn("poll that job's ID", upstream.TASK_INSTRUCTION)
+        self.assertEqual(upstream.get_destination("duckdb").display_name, "DuckDB")
+        with tempfile.TemporaryDirectory() as workspace, patch("elt_environment.agent_worker.subprocess.run") as run:
+            upstream.ensure_container("attempt-solver", Path(workspace))
+        relay, connect, solver = (call.args[0] for call in run.call_args_list)
+        self.assertIn("bridge", relay)
+        self.assertEqual(connect, ["docker", "network", "connect", "--alias", "elt-model",
+                                   "private-solver", "attempt-model"])
+        self.assertIn("--read-only", solver)
+        self.assertIn(f"{Path(workspace).resolve()}:/workspace", solver)
+        self.assertIn("/test/duckdb:/duckdb", solver)
+        self.assertNotIn("bridge", solver)
+        self.assertNotIn("--publish", solver)
 
     def test_snapshot_preparation_gives_each_attempt_a_distinct_airbyte_path(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -303,6 +343,34 @@ class DuckDBTargetTests(unittest.TestCase):
             self.assertEqual(staged["duckdb"]["config"]["destination_path"],
                              "/local/elt-bench-100/attempt/warehouse.duckdb")
 
+    def test_stage_supplies_postgres_connector_blocks_without_overriding_explicit_values(self):
+        defaults = {
+            "ssl_mode": {"disable": {}},
+            "tunnel_method": {"no_tunnel": {}},
+            "replication_method": {"detect_changes_with_xmin_system_column": {}},
+        }
+        explicit = {
+            "ssl_mode": {"require": {}},
+            "tunnel_method": {"password_authentication": {"tunnel_host": "fixture"}},
+            "replication_method": {"scan_changes_with_user_defined_cursor": {}},
+        }
+        for postgres in ({}, explicit):
+            with self.subTest(postgres=postgres), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                source = duckdb_task(root)
+                config_path = source / "config.yaml"
+                config = yaml.safe_load(config_path.read_text())
+                config["postgres"] = {"config": {"tables": ["customers"], **postgres}}
+                original = yaml.safe_dump(config)
+                config_path.write_text(original)
+                target = root / "staged"
+                stage_duckdb_input(source, target, root / "attempt")
+                staged = yaml.safe_load((target / "config.yaml").read_text())
+                self.assertEqual(staged["postgres"]["config"], {
+                    "tables": ["customers"], **defaults, **postgres,
+                })
+                self.assertEqual(config_path.read_text(), original)
+
     def test_feedback_checks_only_configured_and_applied_streams(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -320,6 +388,9 @@ class DuckDBTargetTests(unittest.TestCase):
             target = root / "staged"
             stage_duckdb_input(source, root / "baseline", root / "attempt")
             self.assertFalse((root / "baseline" / "check_streams.py").exists())
+            staged = yaml.safe_load((root / "baseline/config.yaml").read_text())
+            self.assertEqual(staged["postgres"]["config"]["ssl_mode"], {"disable": {}})
+            self.assertNotIn("ssl_mode", yaml.safe_load(config_path.read_text())["postgres"]["config"])
             stage_duckdb_input(source, target, root / "attempt", agent_feedback=True)
             self.assertIn("check_streams.py", public_snapshot(target))
             state = target / "elt" / "terraform.tfstate"
@@ -439,6 +510,27 @@ class DuckDBTargetTests(unittest.TestCase):
             (root / "config.yaml").write_text("public: false\n")
             with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
                 submission_artifact(root, baseline, swe=True, duckdb=True)
+
+    def test_openhands_duckdb_allows_development_scratch_but_protects_public_inputs(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "check_job_status.py").write_text("print('public helper')\n")
+            (root / "elt").mkdir()
+            baseline = public_snapshot(root)
+            (root / "elt/main.tf").write_text("terraform {}\n")
+            (root / ".user.yml").write_text("id: example\n")
+            (root / "logs").mkdir()
+            (root / "logs/dbt.log").write_text("dbt run\n")
+            (root / "trigger_one.py").write_text("print('development scratch')\n")
+            (root / ".terraform.lock.hcl").write_text("# Terraform provider lock\n")
+
+            self.assertEqual(submission_artifact(root, baseline, swe=False, duckdb=True, sdk_agent=True), {
+                "elt/main.tf": "terraform {}\n",
+            })
+
+            (root / "check_job_status.py").write_text("print('changed helper')\n")
+            with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
+                submission_artifact(root, baseline, swe=False, duckdb=True, sdk_agent=True)
 
     def test_sibling_dbt_project_is_staged_under_elt(self):
         with tempfile.TemporaryDirectory() as scratch:

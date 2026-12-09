@@ -44,7 +44,10 @@ from elt_taskgen.runtime.airbyte import (
 )
 from elt_taskgen.runtime.airbyte_gateway import BasicCredential, ForwardResult, make_handler
 from elt_taskgen.runtime.source_environment import SourceEnvironment, _compose_document, _safe_project
-from elt_environment.agent_worker import SWE_STARTUP_FAILURES, start_private_swe
+from elt_environment.agent_worker import (
+    DUCKDB_AGENTS, OPENHANDS_DUCKDB_IMAGE, OPENHANDS_RELEASE, SHORTLIST_AGENTS,
+    SWE_STARTUP_FAILURES, start_private_swe,
+)
 from elt_environment.airbyte_runtime import (
     LOCAL_AIRBYTE_ROOT, ReplayAirbyteClient, airbyte_lease, is_transient_airbyte_error,
 )
@@ -61,6 +64,7 @@ DEFAULT_MODELS = ("inkling", "nemotron")
 IMAGE = "elt-swe-duckdb"
 LOCAL_ROOT = LOCAL_AIRBYTE_ROOT
 WORKER = ENVIRONMENT.parent / "elt_agent_eval_run/agentvenv/bin/python"
+OPENHANDS_WORKER = ENVIRONMENT / f".state/openhands-{OPENHANDS_RELEASE}/bin/python"
 COORDINATOR = ENVIRONMENT / ".venv/bin/python"
 CONNECTOR = "local/elt-destination-duckdb"
 
@@ -227,6 +231,16 @@ def read(path):
     return json.loads(Path(path).read_text())
 
 
+def priority_tasks(output: Path) -> frozenset[str]:
+    path = output / "priority-tasks.json"
+    if not path.is_file():
+        return frozenset()
+    tasks = read(path)
+    if not isinstance(tasks, list) or not all(isinstance(task, str) for task in tasks):
+        raise ValueError(f"{path} must contain a list of task IDs")
+    return frozenset(tasks)
+
+
 def write(path, data):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data, indent=2) + "\n")
@@ -273,18 +287,24 @@ def verify_airbyte_gateway(server, scoped, workspace):
 
 def run_probe(*, release, inputs, output, network, port, runtime, label="inkling",
               local_root=LOCAL_ROOT, grader="elt_environment.duckdb_grader", agent_feedback=False,
-              agent_timeout_s=None, grader_deadline_s=None):
+              agent_timeout_s=None, grader_deadline_s=None, agent="swe"):
     model, renderer = MODELS[label]
+    if agent in SHORTLIST_AGENTS:
+        worker = COORDINATOR
+    else:
+        worker = OPENHANDS_WORKER if agent == "openhands" else WORKER
     grader_command = shlex.join((str(COORDINATOR), "-m", grader, "--runtime", str(runtime)))
     command = [
         str(COORDINATOR), "-m", "elt_environment.probe",
-        f"releases_root={release}", f"inputs_root={inputs}", "agent=swe",
-        f"agent_python={WORKER}", f"agent_network={network}",
+        f"releases_root={release}", f"inputs_root={inputs}", f"agent={agent}",
+        f"agent_python={worker}", f"agent_network={network}",
         f"duckdb_local_root={local_root}", f"duckdb_control_port={port}",
         f"grader_command={grader_command}", f"model_name={model}", f"renderer_name={renderer}",
         "eval_families=0", "samples=1", "max_group_attempts=1", "context_length=65536",
         f"out_dir={output}",
     ]
+    if agent == "openhands":
+        command.append(f"agent_image={OPENHANDS_DUCKDB_IMAGE}")
     if agent_feedback:
         command.append("agent_feedback=True")
     if agent_timeout_s is not None:
@@ -484,6 +504,7 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, exec
             result = (execute or run_probe)(
                 release=release, inputs=inputs, output=output, network=solver_network, port=port,
                 runtime=runtime, label=label, local_root=local_root, agent_feedback=args.agent_feedback,
+                **({"agent": getattr(args, "agent", "swe")} if execute is None else {}),
             )
             result = discard_gateway_failure(output, task, result, gateway)
             if result["groups_discarded"]:
@@ -570,6 +591,7 @@ def main():
     parser.add_argument("--limit", type=int, default=50)
     parser.add_argument("--task-id", action="append")
     parser.add_argument("--model", choices=MODELS, help="Run only this model.")
+    parser.add_argument("--agent", choices=DUCKDB_AGENTS, default="swe")
     parser.add_argument("--agent-feedback", action="store_true")
     parser.add_argument("--checkpoint-after", type=int, choices=range(1, 101), metavar="SCORES")
     parser.add_argument("--retry-unscored", action="store_true")
@@ -594,6 +616,8 @@ def main():
         if len(records) != len(set(args.task_id)):
             parser.error("every --task-id must identify a task in the frozen roster")
     records = records[:1 if args.smoke else args.limit]
+    priority = priority_tasks(args.output)
+    records.sort(key=lambda row: row["task_id"] not in priority)
     env = environment_variables()
     url = env["AIRBYTE_HARNESS_URL"]
     credentials_file = TASKGEN / "secrets/airbyte-base.json"
@@ -634,7 +658,10 @@ def main():
                 return
             summary = args.output / label / record["task_id"] / "summary.json"
             if summary.is_file():
-                if not read(summary)["groups_discarded"]:
+                saved = read(summary)
+                if not saved["groups_discarded"]:
+                    if saved.get("agent") != args.agent:
+                        parser.error(f"{summary} was scored by another agent; use a separate --output")
                     continue
                 if args.checkpoint_after is not None and not args.retry_unscored:
                     pending.append((record, label))

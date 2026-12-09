@@ -1,10 +1,5 @@
 # OpenHands Agent for ELT-Bench
 
-> **Runtime status:** the commands below expose implemented destination paths;
-> they require real destination provisioning and do not by themselves prove a
-> certified Airbyte/warehouse/dbt matrix. See
-> [`../../docs/RUNTIME_STATUS.md`](../../docs/RUNTIME_STATUS.md).
-
 Drives an OpenHands agent against ELT-Bench tasks using the
 [`openhands-sdk`](https://pypi.org/project/openhands-sdk/) Python SDK.
 Uses one Docker container per task, copies the selected destination's input

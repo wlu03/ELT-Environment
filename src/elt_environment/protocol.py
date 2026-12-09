@@ -245,11 +245,18 @@ def parse_request(protocol: str, body: dict) -> Request:
     return Request(protocol, body, messages, specs, native)
 
 
-def completion(request: Request, message: dict, input_tokens: int, output_tokens: int) -> dict:
+def completion(request: Request, message: dict, input_tokens: int, output_tokens: int, *,
+               default_terminal_timeout_s: int | None = None) -> dict:
     content = renderers.get_text_content(message)
     calls = [tc.model_dump() for tc in message.get("tool_calls", [])]
     for tc in calls:
         tc["id"] = tc["id"] or identifier("call")
+        fn = tc["function"]
+        if default_terminal_timeout_s is not None and fn["name"] == "terminal":
+            arguments = json.loads(fn["arguments"])
+            if isinstance(arguments, dict) and arguments.get("timeout") is None:
+                arguments["timeout"] = default_terminal_timeout_s
+                fn["arguments"] = json.dumps(arguments)
     model = request.body.get("model", "tinker")
     if request.protocol == "chat":
         reply = {"role": "assistant", "content": content or None}

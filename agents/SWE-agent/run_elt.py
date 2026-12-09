@@ -124,10 +124,6 @@ def main(argv: list[str] | None = None) -> int:
                     str(args.cost_limit),
                     "--agent.model.name",
                     args.model,
-                    # Claude 4.x models accept only the default temperature;
-                    # the shipped config's 0.0 makes litellm refuse every call.
-                    "--agent.model.temperature",
-                    "1.0",
                 ]
                 print(f"RUN {task}: {' '.join(command)}")
                 if args.dry_run:

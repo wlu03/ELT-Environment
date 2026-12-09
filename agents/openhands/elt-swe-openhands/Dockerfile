@@ -39,8 +39,7 @@ RUN pip install \
 RUN pip install --no-cache-dir \
         openhands-sdk==1.19.1 \
         openhands-tools==1.19.1 \
-        openhands-agent-server==1.19.1 \
-        lmnr==0.7.47
+        openhands-agent-server==1.19.1
 
 RUN apt-get update && apt-get install -y \
     gnupg \

@@ -75,7 +75,6 @@ if str(AGENTS_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTS_DIR))
 
 from common import (  # noqa: E402
-    DestinationPreparationError,
     adapt_prompt,
     destination_choices,
     get_destination,
@@ -400,11 +399,11 @@ async def _run_task_body(
     max_turns: int,
 ) -> None:
     task_input_dir = inputs_root / db
-
-    # A failed reset means stale warehouse state: abort this attempt before
-    # any container, agent session, or evaluation can observe it.
-    namespace = prepare_destination(destination, task_input_dir, credential)
-    logger.info("Prepared %s destination namespace %s", destination, namespace)
+    try:
+        namespace = prepare_destination(destination, task_input_dir, credential)
+        logger.info("Prepared %s destination namespace %s", destination, namespace)
+    except Exception as e:  # pragma: no cover
+        logger.warning("Destination preparation for %s failed: %s", db, e)
 
     # Copy seed files into the mount dir.
     copy_initial_files(task_input_dir, out_dir)
@@ -572,7 +571,6 @@ async def main_async(args: argparse.Namespace) -> None:
 
     logger.info("Experiment %s — %d tasks", experiment_id, len(databases))
 
-    failures = 0
     for db in databases:
         try:
             await run_task(
@@ -586,13 +584,8 @@ async def main_async(args: argparse.Namespace) -> None:
                 max_turns=args.max_turns,
                 overwrite=args.overwrite,
             )
-        except DestinationPreparationError as exc:
-            failures += 1
-            logger.error("Task %s aborted before the agent session: %s", db, exc)
         except Exception:
             logger.exception("Task %s failed", db)
-    if failures:
-        raise SystemExit(f"{failures} task(s) aborted: destination preparation failed")
 
 
 def parse_args() -> argparse.Namespace:

@@ -1,5 +1,8 @@
 # ELT-Environment
 
+This is the original-harness control. The five runners are sourced from the
+committed ELT-Bench checkout. See the [paired evaluation protocol](docs/harness-tax.md).
+
 Run ELT-Bench agents with a model served by Tinker and train on multi-turn trajectories. The original agents keep their prompts, tools and execution loops the same. The fastest start to this is to use `agent=codex`. This select the type of framework to use. 
 
 ## Setup
@@ -30,10 +33,9 @@ Agent choices:
 - `swe`: original SWE-agent framework and `elt_fc.yaml`; image `elt-swe`.
 - `codex`: original OpenAI Agents SDK runner; image `elt-swe`.
 - `claude`: original Claude Agent SDK runner; image `elt-swe-claude`.
-- `openhands`: original OpenHands runner, including its condenser; image `elt-swe-openhands`.
+- `openhands`: original OpenHands 1.19.1 with its condenser. See the [paired evaluation setup](docs/harness-tax.md).
 
-All agents except Spider support the original runner's Snowflake, Databricks
-and Redshift destinations. See each folder's requirements and Docker build files.
+The original agents other than Spider support Snowflake, Databricks and Redshift.
 
 
 ```bash
@@ -99,6 +101,29 @@ Build the DuckDB solver image from the existing `elt-swe` image.
 docker build -t elt-swe-duckdb -f agents/SWE-agent/docker/elt-swe/DuckDB.Dockerfile agents/SWE-agent/docker/elt-swe
 ```
 
+To use the Claude Agent SDK with the same DuckDB evaluator, install the
+Claude SDK requirements in the agent worker environment and build the
+Claude Code and DuckDB images:
+
+```bash
+docker build -t elt-swe-claude agents/claude_agent/elt-swe-claude
+docker build -t elt-claude-duckdb -f agents/claude_agent/elt-swe-claude/DuckDB.Dockerfile agents
+```
+
+From this directory, run one task using the same Tinker setup as the other harnesses:
+
+```bash
+../ELT-taskgen/.venv/bin/python runtime/elt_bench_evaluation.py \
+  --agent claude --model inkling-mini --task-id trains --output .state/claude-elt-bench
+
+../ELT-taskgen/.venv/bin/python runtime/duckdb_evaluation.py \
+  --suite /path/to/generated-suite --agent claude --model inkling-mini \
+  --limit 1 --output .state/claude-generated
+```
+
+Here `claude` selects the agent harness, not the model. Inkling inference
+uses Tinker through the per-attempt model relay, without an Anthropic API key.
+
 Set `duckdb_local_root` to a dedicated host directory mounted as `/local` in
 the Airbyte destination worker. The host user and the Airbyte worker need
 write access through the mount. The solver receives only its attempt's
@@ -127,10 +152,10 @@ connections in the task-owned workspace. It stops development, syncs each
 hidden population into a fresh DuckDB file, checks raw row counts, and runs
 dbt without network access. Give this runtime one live rollout at a time.
 
-### Inkling 2 Small on ELT-Bench
+### Inkling on ELT-Bench
 
 `runtime/elt_bench_evaluation.py` runs the 100 tasks in the sibling `ELT-Bench/`
-checkout using SWE-agent and `thinkingmachines/Inkling-2-Small` on Tinker. It
+checkout using the selected agent harness and Inkling model on Tinker. It
 preserves the checked-out data models and schemas. The grader replays the
 submitted Airbyte connections into a fresh DuckDB file, checks the upstream
 Stage 1 counts, runs dbt, and uses the upstream Stage 2 comparator with the

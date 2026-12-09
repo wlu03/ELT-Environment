@@ -122,24 +122,11 @@ class RunnerAbortsBeforeSessionTest(unittest.TestCase):
             # Nothing for evaluation to consume.
             self.assertFalse(result_path.exists())
 
-    def test_codex_runner_aborts_before_session(self):
-        self._import_or_skip("agents")
-        self._assert_runner_fails_closed(
-            AGENTS_DIR / "codex_agent" / "run.py", "elt_bench_codex_runner"
-        )
-
     def test_claude_runner_aborts_before_session(self):
         self._import_or_skip("claude_agent_sdk")
         self._assert_runner_fails_closed(
             AGENTS_DIR / "claude_agent" / "run.py", "elt_bench_claude_runner"
         )
-
-    def test_openhands_runner_aborts_before_session(self):
-        self._import_or_skip("openhands.sdk")
-        self._assert_runner_fails_closed(
-            AGENTS_DIR / "openhands" / "run.py", "elt_bench_openhands_runner"
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

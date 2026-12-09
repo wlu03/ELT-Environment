@@ -1,0 +1,42 @@
+diff --git a/elt-bench/databricks/works_cycles/config.yaml b/elt-bench/databricks/works_cycles/config.yaml
+index ad3b8dd..452bfd1 100644
+--- a/elt-bench/databricks/works_cycles/config.yaml
++++ b/elt-bench/databricks/works_cycles/config.yaml
+@@ -148 +148 @@ databricks:
+-    schema: work_cycles
++    schema: works_cycles
+diff --git a/elt-bench/databricks/world_development_indicators/data_model.yaml b/elt-bench/databricks/world_development_indicators/data_model.yaml
+index f145d7d..531e411 100644
+--- a/elt-bench/databricks/world_development_indicators/data_model.yaml
++++ b/elt-bench/databricks/world_development_indicators/data_model.yaml
+@@ -14 +14 @@ models:
+-        description: The lowest value of the indicator belongs to 'Health: Population: Structure' in the period 1960 to 1965.
++        description: "The lowest value of the indicator belongs to 'Health: Population: Structure' in the period 1960 to 1965."
+diff --git a/elt-bench/redshift/works_cycles/config.yaml b/elt-bench/redshift/works_cycles/config.yaml
+index 7242146..10e7ba0 100644
+--- a/elt-bench/redshift/works_cycles/config.yaml
++++ b/elt-bench/redshift/works_cycles/config.yaml
+@@ -149 +149 @@ redshift:
+-    schema: work_cycles
++    schema: works_cycles
+diff --git a/elt-bench/redshift/world_development_indicators/data_model.yaml b/elt-bench/redshift/world_development_indicators/data_model.yaml
+index f145d7d..531e411 100644
+--- a/elt-bench/redshift/world_development_indicators/data_model.yaml
++++ b/elt-bench/redshift/world_development_indicators/data_model.yaml
+@@ -14 +14 @@ models:
+-        description: The lowest value of the indicator belongs to 'Health: Population: Structure' in the period 1960 to 1965.
++        description: "The lowest value of the indicator belongs to 'Health: Population: Structure' in the period 1960 to 1965."
+diff --git a/elt-bench/snowflake/works_cycles/config.yaml b/elt-bench/snowflake/works_cycles/config.yaml
+index 67f747f..8a2de90 100644
+--- a/elt-bench/snowflake/works_cycles/config.yaml
++++ b/elt-bench/snowflake/works_cycles/config.yaml
+@@ -144 +144 @@ snowflake:
+-    database: work_cycles
++    database: works_cycles
+diff --git a/elt-bench/snowflake/world_development_indicators/data_model.yaml b/elt-bench/snowflake/world_development_indicators/data_model.yaml
+index f145d7d..531e411 100644
+--- a/elt-bench/snowflake/world_development_indicators/data_model.yaml
++++ b/elt-bench/snowflake/world_development_indicators/data_model.yaml
+@@ -14 +14 @@ models:
+-        description: The lowest value of the indicator belongs to 'Health: Population: Structure' in the period 1960 to 1965.
++        description: "The lowest value of the indicator belongs to 'Health: Population: Structure' in the period 1960 to 1965."

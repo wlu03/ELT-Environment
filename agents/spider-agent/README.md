@@ -1,12 +1,6 @@
 # Spider-Agent
 Spider-Agent is proposed by [xlang-ai](https://github.com/xlang-ai/Spider2) which primarily focused on database-related coding tasks and projects. We have modified it for ELT-Bench to evaluate its performance.
 
-> **Legacy Snowflake-only runner:** this directory does not use the unified
-> warehouse dispatcher and cannot become a Databricks or Redshift run by
-> changing its input path. It is excluded from `agents/run.py`. Use the current
-> runtime status in [`../../docs/RUNTIME_STATUS.md`](../../docs/RUNTIME_STATUS.md)
-> before running it.
-
 ## Evaluating Spider-Agent on ELT-Bench
 ### Setup
 ```
@@ -50,7 +44,7 @@ export OPENAI_API_KEY=your_openai_api_key
 export GEMINI_API_KEY=your_genmini_api_key
 ```
 
-##### Run
+##### Run 
 
 
 ```python
@@ -71,4 +65,6 @@ python run.py --model gpt-4o --suffix test1
 - `BQ_GET_TABLE_INFO`: Retrieves detailed column information for a specific table in BigQuery.
 - `BQ_SAMPLE_ROWS`: Samples a specified number of rows from a BigQuery table and saves them as JSON.
 - `Terminate`: Marks the completion of the task, returning the final result or file path.
+
+
 

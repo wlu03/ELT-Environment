@@ -23,13 +23,6 @@ It does so by using configurable [agent-computer interfaces](https://arxiv.org/a
 SWE-agent is built and maintained by researchers from Princeton University and Stanford University.
 
 ## Evaluate SWE-agent on ELT-Bench
-
-> The commands below are implemented real-destination paths, not certification
-> evidence. Provision an isolated destination and satisfy the pinned runtime
-> requirements in
-> [`../../docs/RUNTIME_STATUS.md`](../../docs/RUNTIME_STATUS.md) before treating
-> a run as a benchmark or certification result.
-
 ``` bash
 cd docker/elt-swe
 docker build -t elt-swe .

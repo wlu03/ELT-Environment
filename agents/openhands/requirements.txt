@@ -6,4 +6,3 @@ databricks-sql-connector
 databricks-sdk
 redshift-connector
 PyYAML
-lmnr==0.7.47
