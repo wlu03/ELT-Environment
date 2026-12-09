@@ -58,6 +58,8 @@ The additional shortlist solvers are DuckDB-only.
 - `max_turns` bounds model calls per attempt, including condenser calls.
 - `max_steps` bounds training updates. 
 - `max_tokens` applies to each sampled reply.
+- The bridge shortens older structured tool outputs only when the rendered
+  input would overflow the context window. It keeps tool IDs and message order.
 
 Training shows an overall progress bar with completed steps, elapsed time and
 estimated time remaining, alongside the per-batch sampling bar. It respects

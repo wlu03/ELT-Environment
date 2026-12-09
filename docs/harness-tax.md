@@ -5,6 +5,13 @@
 | `harness-tax/original-elt-bench` | The five original runtimes, copied from the committed sibling `ELT-Bench/` at `55dcefcca9e51173c7871aca84c54b09f0137091`. |
 | `harness-tax/fixed-and-new` | The corrected five and five additional DuckDB clients. |
 
+The fixed-and-new arm registers **10 harnesses**:
+
+- Fixed legacy runners: `spider`, `swe`, `openhands`, `codex` (Agents SDK), `claude`.
+- New DuckDB clients: `pi`, `mini-swe`, `opencode`, `codex-cli`, `deep-agents`.
+
+All ten are available through the fixed branch's DuckDB evaluator.
+
 The control retains the original bodies, configs, wrappers, and requirement
 files in the five runner directories. It does not include cached Python
 files, logs, or unrelated demonstration traces from ELT-Bench. The
@@ -61,8 +68,15 @@ On the **fixed** checkout, follow the OpenHands 1.66.0 instructions in
 checkout has the shortlist build and smoke instructions in
 `agents/harnesses/README.md`.
 
-All five original harnesses (`swe`, `claude`, `openhands`, `codex`, and
-`spider`) use the built-in DuckDB evaluator on both arms. Codex uses the
+Use the fixed checkout's Claude SDK pin (0.2.160) on both arms without changing
+the original runner files. The tool menu, structured-output compaction, and
+other reliability fixes are part of the fixed arm only.
+
+All five legacy harnesses use the built-in DuckDB evaluator on the fixed arm.
+The published original arm can pair SWE-agent, Claude, and OpenHands on
+DuckDB. Pairing Codex or Spider on DuckDB requires the matching compatibility
+adapter in the control checkout, with the original runner behavior intact.
+Codex uses the
 Agents SDK's shell and patch tools. Spider uses its existing `LOCAL_DB_SQL`
 action against the attempt's DuckDB file. Both use `elt-swe-duckdb` and
 connect to Tinker through the host, without a cloud warehouse or a custom

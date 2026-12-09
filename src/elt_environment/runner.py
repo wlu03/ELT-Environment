@@ -49,8 +49,8 @@ MODULES = {
     "swe": ("sweagent", "swerex", "litellm", "yaml"),
     "codex": ("agents", "openai", "yaml"),
     "claude": ("claude_agent_sdk", "yaml"),
-    "openhands": ("openhands.sdk", "openhands.tools", "lmnr", "yaml"),
-    **dict.fromkeys(SHORTLIST_AGENTS, ()),
+    "openhands": ("openhands.sdk", "openhands.tools", "yaml"),
+    **dict.fromkeys(SHORTLIST_AGENTS, ()),  # Dependencies are in the toolchain image.
 }
 
 
@@ -342,7 +342,10 @@ def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: b
 class AgentSession:
     def __init__(self, task, renderer, config: AgentConfig):
         self.task, self.config = task, config
-        self.bridge = Bridge(renderer, bind_host=config.bridge_bind_host)
+        self.bridge = Bridge(
+            renderer, bind_host=config.bridge_bind_host,
+            max_input_tokens=config.context_length - config.max_tokens,
+        )
         self.process = None
         self.done = None
         self.lock = None

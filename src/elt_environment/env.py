@@ -136,6 +136,7 @@ class EltEnv(Env):
             reply = completion(
                 self.pending.request, message, self.pending.observation.length, len(action),
                 default_terminal_timeout_s=60 if self.agent.agent == "openhands" else None,
+                unique_chat_tool_ids=self.agent.agent == "openhands",
             )
         except (ValueError, TypeError):
             return await self._handle_format_error()
@@ -175,7 +176,9 @@ class EltEnv(Env):
                 "content": "Your previous response could not be parsed. No tool call ran. "
                            "Send the next tool call with complete, valid JSON, including every closing brace.",
             }
-            observation = replace(request, messages=[*request.messages, correction]).render(self.renderer)
+            observation = replace(request, messages=[*request.messages, correction]).render(
+                self.renderer, max_input_tokens=self.agent.context_length - self.agent.max_tokens,
+            )
             if observation.length + self.agent.max_tokens <= self.agent.context_length:
                 self.pending.observation = observation
                 self.format_retries += 1

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import datetime
 import json
 import logging
@@ -40,6 +41,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +105,9 @@ NETWORK_NAME = "elt-docker_elt_network"
 CONTAINER_WORKDIR = "/workspace"
 DEFAULT_BASH_TIMEOUT_SEC = 600
 FILE_IO_TIMEOUT_SEC = 120
+MAX_SHELL_OUTPUT_CHARS = 16_000
+SHELL_TIMEOUT_GRACE_SEC = 0.25
+_SHELL_OUTPUT_OMITTED = "\n[... shell output shortened ...]\n"
 
 SYSTEM_PROMPT_TEMPLATE = """You are a data engineer skilled in databases, SQL, and building ELT pipelines.
 
@@ -120,7 +126,8 @@ This task is divided into two stages:
 TOOL USAGE:
   - shell: run shell commands inside the container — terraform, dbt, python,
     psql, plus everyday utilities (cat, ls, grep, find, rg, head, tail) for
-    reading and searching files.
+    reading and searching files. Request targeted output (relevant lines or
+    schema fields), and run long commands separately from other commands.
   - apply_patch: create, update, move, or delete files using the V4A diff
     format. Use this for all file edits.
 
@@ -182,6 +189,7 @@ def ensure_container(container_name: str, mnt_dir: Path) -> None:
         "--network", NETWORK_NAME,
         "-v", f"{mnt_abs}:{CONTAINER_WORKDIR}",
         "-w", CONTAINER_WORKDIR,
+        "-e", "DBT_LOG_PATH=/tmp/elt-dbt-logs",
         IMAGE_NAME,
         "sleep", "infinity",
     ])
@@ -204,14 +212,61 @@ def copy_initial_files(src: Path, dst: Path) -> None:
             shutil.copy2(item, target)
 
 
+@dataclass
+class _ShellCapture:
+    head: str = ""
+    tail: str = ""
+    length: int = 0
+
+    def add(self, text: str, limit: int) -> None:
+        self.length += len(text)
+        if limit:
+            self.head += text[:max(0, limit - len(self.head))]
+            self.tail = (self.tail + text)[-limit:]
+
+    def preview(self, limit: int) -> str:
+        if self.length <= limit:
+            return self.head
+        if limit <= len(_SHELL_OUTPUT_OMITTED) + 1:
+            return self.tail[-limit:] if limit else ""
+        keep = limit - len(_SHELL_OUTPUT_OMITTED)
+        prefix = keep // 2
+        return self.head[:prefix] + _SHELL_OUTPUT_OMITTED + self.tail[-(keep - prefix):]
+
+
+async def _capture_shell_stream(stream: asyncio.StreamReader, limit: int) -> _ShellCapture:
+    capture = _ShellCapture()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    while chunk := await stream.read(8192):
+        capture.add(decoder.decode(chunk), limit)
+    capture.add(decoder.decode(b"", final=True), limit)
+    return capture
+
+
+async def _capture_shell_output(proc: asyncio.subprocess.Process, limit: int) -> tuple[str, str]:
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout, stderr = await asyncio.gather(
+        _capture_shell_stream(proc.stdout, limit), _capture_shell_stream(proc.stderr, limit)
+    )
+    await proc.wait()
+    # Reserve room for diagnostics even when stdout alone would fill the response.
+    stderr_room = min(stderr.length, max(1, limit // 2)) if limit else 0
+    stdout_room = min(stdout.length, limit - stderr_room)
+    return stdout.preview(stdout_room), stderr.preview(limit - stdout_room)
+
+
 async def _docker_exec(
     container_name: str,
     argv: list[str],
     *,
     stdin_data: str | None = None,
-    timeout_sec: int = DEFAULT_BASH_TIMEOUT_SEC,
+    timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
+    output_limit: int | None = None,
 ) -> tuple[int, str, str]:
     """Run `argv` inside `container_name` via `docker exec`. Returns (rc, stdout, stderr)."""
+    if output_limit is not None and stdin_data is not None:
+        raise ValueError("bounded shell capture does not support stdin")
+    deadline = asyncio.get_running_loop().time() + timeout_sec
     flags = ["-w", CONTAINER_WORKDIR]
     if stdin_data is not None:
         flags.append("-i")
@@ -221,20 +276,25 @@ async def _docker_exec(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    try:
-        out_b, err_b = await asyncio.wait_for(
-            proc.communicate(stdin_data.encode("utf-8") if stdin_data is not None else None),
-            timeout=timeout_sec,
+    async def read_output() -> tuple[str, str]:
+        if output_limit is not None:
+            return await _capture_shell_output(proc, output_limit)
+        out, err = await proc.communicate(
+            stdin_data.encode("utf-8") if stdin_data is not None else None
         )
-    except asyncio.TimeoutError:
-        proc.kill()
+        return out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
+
+    try:
+        out, err = await asyncio.wait_for(
+            read_output(), timeout=max(0, deadline - asyncio.get_running_loop().time())
+        )
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
         await proc.communicate()
         raise
-    return (
-        proc.returncode if proc.returncode is not None else -1,
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
-    )
+    return proc.returncode if proc.returncode is not None else -1, out, err
 
 
 # ---------- Codex-native tools (closed over the per-task container) ----------
@@ -258,25 +318,41 @@ def make_shell_tool(container_name: str) -> ShellTool:
     async def executor(req: ShellCommandRequest) -> ShellResult:
         action = req.data.action
         commands = list(action.commands)
-        timeout_sec = (
-            DEFAULT_BASH_TIMEOUT_SEC
-            if not action.timeout_ms
-            else max(1, int(action.timeout_ms / 1000))
+        timeout_sec = min(
+            DEFAULT_BASH_TIMEOUT_SEC,
+            max(0.001, action.timeout_ms / 1000) if action.timeout_ms else DEFAULT_BASH_TIMEOUT_SEC,
         )
+        output_limit = (
+            MAX_SHELL_OUTPUT_CHARS if action.max_output_length is None
+            else min(MAX_SHELL_OUTPUT_CHARS, max(0, action.max_output_length))
+        )
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + timeout_sec
         outputs: list[ShellCommandOutput] = []
-        for cmd in commands:
+        share, extra = divmod(output_limit, max(1, len(commands)))
+        for index, cmd in enumerate(commands):
+            limit = share + int(index < extra)
             try:
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
                 rc, out, err = await _docker_exec(
                     container_name,
-                    ["bash", "-lc", cmd],
-                    timeout_sec=timeout_sec,
+                    # Killing the docker client alone can leave a command running in
+                    # the container. Set an in-container backstop slightly later.
+                    [
+                        "timeout", "--kill-after=1s",
+                        f"{remaining + SHELL_TIMEOUT_GRACE_SEC:.3f}s", "bash", "-lc", cmd,
+                    ],
+                    timeout_sec=remaining,
+                    output_limit=limit,
                 )
             except asyncio.TimeoutError:
                 outputs.append(
                     ShellCommandOutput(
                         command=cmd,
                         stdout="",
-                        stderr=f"TIMEOUT after {timeout_sec}s",
+                        stderr=f"TIMEOUT: shell call exceeded {timeout_sec:g}s"[:limit],
                         outcome=ShellCallOutcome(type="timeout"),
                     )
                 )
@@ -290,7 +366,7 @@ def make_shell_tool(container_name: str) -> ShellTool:
                     outcome=ShellCallOutcome(type="exit", exit_code=rc),
                 )
             )
-        return ShellResult(output=outputs, max_output_length=action.max_output_length)
+        return ShellResult(output=outputs, max_output_length=output_limit)
 
     return ShellTool(executor=executor, environment={"type": "local"})
 

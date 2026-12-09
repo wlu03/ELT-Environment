@@ -25,9 +25,11 @@ class Pending:
 
 
 class Bridge:
-    def __init__(self, renderer, *, bind_host: str = "127.0.0.1"):
+    def __init__(self, renderer, *, bind_host: str = "127.0.0.1",
+                 max_input_tokens: int | None = None):
         self.renderer = renderer
         self.bind_host = bind_host
+        self.max_input_tokens = max_input_tokens
         self.token = secrets.token_urlsafe(32)
         self.pending: asyncio.Queue[Pending] = asyncio.Queue()
         self.requests: set[asyncio.Future] = set()
@@ -67,13 +69,16 @@ class Bridge:
         try:
             body = await http.json()
             request = parse_request(protocol, body)
-            observation = request.render(self.renderer)
+            count_only = http.path.endswith("count_tokens")
+            observation = request.render(
+                self.renderer, max_input_tokens=None if count_only else self.max_input_tokens
+            )
         except (ValueError, KeyError, TypeError, NotImplementedError):
             self.fail("provider_request_unsupported")
             return web.json_response(
                 {"error": {"message": "unsupported provider request"}}, status=400
             )
-        if http.path.endswith("count_tokens"):
+        if count_only:
             return web.json_response({"input_tokens": observation.length})
         future = asyncio.get_running_loop().create_future()
         self.requests.add(future)
