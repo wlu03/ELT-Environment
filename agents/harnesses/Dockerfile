@@ -9,7 +9,6 @@ COPY --from=javascript /usr/local/bin/node /usr/local/bin/node
 COPY --from=javascript /opt/elt/javascript /opt/elt/javascript
 ENV PATH=/opt/elt/javascript/node_modules/.bin:$PATH
 
-# OpenCode v2 publishes the standalone CLI as a release binary.
 RUN set -eux; \
     case "$TARGETARCH" in \
       arm64) asset=opencode-linux-arm64.tar.gz; digest=80cc40d5e38bdd55b70582cb640b94a2f66d336868d3683d1265304119df65b1 ;; \

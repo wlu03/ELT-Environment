@@ -132,7 +132,7 @@ def dbt_package_manifest(project: Path) -> tuple[Path, dict] | None:
         try:
             document = yaml.safe_load(path.read_text())
         except yaml.YAMLError:
-            return None  # dbt reports the malformed manifest when it runs.
+            return None
         if isinstance(document, dict) and isinstance(document.get("packages"), list):
             return path, document
     return None
@@ -159,8 +159,6 @@ def local_dbt_package(root: Path, project: Path, location: object) -> Path | Non
 
 
 def vendored_dbt_copies(project: Path, projects: set[Path], declaration: dict):
-    # A submitted project can keep a copy of a package supplied by the harness.
-    # Match both the directory and the declared dbt name before ignoring it.
     reference = declaration.get("local") or declaration.get("package")
     if not isinstance(reference, str):
         return
@@ -417,7 +415,6 @@ def invalid_s3_stream(
             ):
                 return True
     except (AirbyteError, KeyError, TypeError, AttributeError, ValueError, OSError, yaml.YAMLError):
-        # The replay stays unscored when the service cannot supply conclusive metadata.
         pass
     return False
 
@@ -451,7 +448,6 @@ def registered_submission(request: dict, runtime: dict, client: AirbyteClient, s
 
 @contextmanager
 def fresh_storage(storage: Path):
-    # Keep the registered Airbyte path and discard the solver-writable database.
     with tempfile.TemporaryDirectory(dir=storage.parent, prefix="replay-") as scratch:
         storage.rename(Path(scratch) / "previous")
         storage.mkdir(mode=0o733)
@@ -547,7 +543,6 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
                         result = reward(False, 0.0)
                         result["metrics"]["s3_stream_configuration_error"] = 1.0
                         return result
-                    # A failed replay job needs attribution before it can become a model label.
                     print(f"Airbyte replay failed on {population}, job {error.job_id}", file=sys.stderr)
                     return {"label_valid": False, "reason_code": "airbyte_replay_incomplete"}
                 el = (storage / "warehouse.duckdb").is_file() and (

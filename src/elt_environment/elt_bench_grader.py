@@ -155,8 +155,6 @@ def prepare_dbt_packages(root: Path, project: Path, dbt_utils: Path | None) -> b
 
 
 def wait_for_airbyte_slot(client: AirbyteClient) -> None:
-    # A solver or another suite can start a sync outside the benchmark grading lock.
-    # Give those jobs time to finish without discarding a submission on a busy worker.
     deadline = time.monotonic() + 120
     while any(
         client.request("GET", f"jobs?jobType=sync&status={status}&limit=1")["data"]
@@ -171,7 +169,6 @@ def wait_for_airbyte_slot(client: AirbyteClient) -> None:
 def replay_connections(client: AirbyteClient, registered: list[str], connections: list[str],
                        store: Path, *, sync_timeout: float = 1500) -> list[int]:
     for attempt in range(2):
-        # The solver has exited. Finish cancelling its jobs before replacing the database.
         settle_jobs(client, registered, timeout=180, cancel=True)
         wait_for_airbyte_slot(client)
         jobs = []
@@ -190,7 +187,6 @@ def replay_connections(client: AirbyteClient, registered: list[str], connections
                     raise
             else:
                 return jobs
-        # A competing job may have written to the replay file. Drain and reset it again.
         print("Airbyte replay start conflicted, retrying from an empty DuckDB file", file=sys.stderr)
         time.sleep(5)
 
@@ -249,7 +245,6 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
 
     submission = temp / "submission"
     project = stage_submission(request["files"], submission)
-    # Isolated benchmark namespaces still share one Docker VM and Airbyte worker.
     with airbyte_lease("elt-bench-grading.lock", store.parent):
         try:
             actual = replay_rows(client, sorted(registered), connections, store, config["schema"], counts,
@@ -263,7 +258,6 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
             dbt_utils = Path(runtime["dbt_utils"]) if runtime.get("dbt_utils") else None
             install_packages = prepare_dbt_packages(submission, project, dbt_utils)
             timeout = runtime.get("dbt_timeout_s", 240)
-            # On the largest fixtures, analytical windows can exhaust the default dbt container.
             memory_gb = 5 if sum(counts.values()) >= 50_000_000 else 2
             run_dbt(store, submission, project, "elt_bench",
                     install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)

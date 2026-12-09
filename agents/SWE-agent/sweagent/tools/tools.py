@@ -90,6 +90,9 @@ class ToolConfig(BaseModel):
     execution_timeout: int = 30
     """Timeout for executing commands in the environment"""
 
+    report_shell_failures: bool = False
+    """Enable pipefail and include nonzero or unavailable exit status in agent observations."""
+
     install_timeout: int = 300
     """Timeout used for each of the installation commands"""
 
@@ -193,7 +196,10 @@ class ToolHandler:
     def reset(self, env: SWEEnv) -> None:
         self.logger.info("Resetting tools")
         env.set_env_variables(self.config.env_variables)
-        env.communicate(" && ".join(self._reset_commands), check="raise", timeout=self.config.install_timeout)
+        commands = list(self._reset_commands)
+        if self.config.report_shell_failures:
+            commands.append("set -o pipefail")
+        env.communicate(" && ".join(commands), check="raise", timeout=self.config.install_timeout)
 
     async def _upload_bundles(self, env: SWEEnv) -> None:
         await asyncio.gather(

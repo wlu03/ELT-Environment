@@ -11,7 +11,6 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 URL = "http://elt-model:7802/v1"
-# The coordinator chooses the actual Tinker checkpoint and renderer.
 MODEL = "elt-inkling"
 WORKSPACE = "/workspace"
 RESULT_PREFIX = "ELT_HARNESS_RESULT "
@@ -101,7 +100,6 @@ def run_opencode(config: dict) -> None:
         "model": selected,
         "update": "disable",
         "automations": False,
-        # The worktree admin tool shares the edit permission with file edits.
         "plugins": ["-opencode.tools"],
         "providers": {"elt": {
             "package": "@opencode/ai/providers/openai-compatible",
@@ -122,8 +120,6 @@ def run_opencode(config: dict) -> None:
 
 
 def run_codex(config: dict) -> None:
-    # An unrecognized model slug uses the CLI's ordinary JSON shell tools and
-    # does not advertise OpenAI-only freeform apply_patch to the bridge.
     cfg = Path("/root/.codex/config.toml")
     cfg.parent.mkdir(parents=True, exist_ok=True)
     input_limit = config["context_length"] - config["max_tokens"]
@@ -150,8 +146,6 @@ requires_openai_auth = false
 [model_providers.elt.capabilities]
 remote_compaction = "unsupported"
 """)
-    # The private outer Docker container is the workspace boundary, as for the
-    # other harnesses. Its read-only root and mounts also cover child tools.
     cli(["codex", "exec", "--skip-git-repo-check", "--json", "--ephemeral",
          "--sandbox", "danger-full-access", "-"], prompt=config["prompt"])
 
@@ -191,7 +185,6 @@ def run_deep_agents(config: dict) -> None:
                             log.write("\n[stderr]\n")
                             log.write(stderr)
                 except OSError:
-                    # Keep the diagnostic tail even if private scratch storage is full.
                     tail = (stderr or stdout or "")[-8000:]
                     return f"Full log unavailable. Command tail follows after the excerpt.\n{excerpt}\n\n{tail}", True
                 return f"Full command log: /elt-context/{relative_path}\n{excerpt}", True
@@ -220,8 +213,6 @@ def main() -> None:
     agent = config["agent"]
     status = runners[agent](config) or {"finished": True, "exit_status": "completed"}
     print(RESULT_PREFIX + json.dumps(status), flush=True)
-    # Pi's JSON mode can exit zero on provider errors. Token-limited work can
-    # still be graded, but provider errors and aborts must fail the worker.
     if agent == "pi" and status["exit_status"] in {"error", "aborted"}:
         raise SystemExit(1)
 

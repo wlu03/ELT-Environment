@@ -166,7 +166,7 @@ class SWEEnv:
         timeout: int | float = 25,
         *,
         set_last_action: bool = False,
-        check: Literal["warn", "ignore", "raise"] = "ignore",
+        check: Literal["warn", "ignore", "raise", "feedback"] = "ignore",
         error_msg: str = "Command failed",
     ) -> str:
         """Executes a command in the running shell. The details of this are handled by
@@ -176,8 +176,8 @@ class SWEEnv:
             input: input to send to container
             timeout_duration: duration to wait for output
             set_last_action: whether to set the LAST_ACTION environment variable
-            check: `ignore`: do not extract exit code (more stable), `warn`: extract exit code and log error if
-                exit code is non-zero, `raise`: raise error if exit code is non-zero
+            check: `ignore`: do not report exit status, `warn`: log on failure,
+                `raise`: raise on failure, `feedback`: report failure or unavailable status in the output
             error_msg: error message to raise if the command fails
 
         Returns:
@@ -190,7 +190,16 @@ class SWEEnv:
         )
         output = r.output
         self.logger.log(logging.TRACE, "Output:\n%s", output)  # type: ignore
-        if check != "ignore" and r.exit_code != 0:
+        if check == "feedback" and r.exit_code != 0:
+            status = (
+                "Shell exit status unavailable"
+                if r.exit_code is None
+                else f"Shell exited with status {r.exit_code}"
+            )
+            if output:
+                output = output.rstrip("\r\n") + "\n\n"
+            output += f"[{status}]"
+        elif check != "ignore" and r.exit_code != 0:
             self.logger.error(f"{error_msg}:\n{output}")
             msg = f"Command {input!r} failed ({r.exit_code=}): {error_msg}"
             self.logger.error(msg)

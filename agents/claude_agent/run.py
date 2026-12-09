@@ -127,6 +127,7 @@ CONTAINER_ENV_PASSTHROUGH = (
 CONTAINER_ENV_FIXED = {
     "BASH_DEFAULT_TIMEOUT_MS": "600000",
     "BASH_MAX_TIMEOUT_MS": "1800000",
+    "DBT_LOG_PATH": "/tmp/elt-dbt-logs",
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_TELEMETRY": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -144,8 +145,11 @@ TOOL USAGE:
   - Read / Write / Edit / Glob / Grep: operate on files under `{container_workdir}`. Prefer these over shell utilities for file I/O.
   - Bash: run a shell command in the container (cwd = `{container_workdir}`). All commands — terraform, dbt, python, psql, etc. — run here.
 
-First, you should _always_ include a general thought about what you're going to do next.
-Then issue the corresponding tool call. Wait for the tool result before continuing with more discussion and commands.
+Use `config.yaml` to identify the applicable connector references. Use Grep and bounded Read ranges
+for long files. If you need `terraform providers schema -json`, filter it to the relevant resource
+and fields before printing. Use LIMIT for data previews. Avoid repeating unchanged tool results.
+Once you have the required details, write and validate the pipeline in small steps. Keep narration
+brief. Preserve command exit status and relevant errors when narrowing diagnostic output.
 """
 
 TASK_INSTRUCTION = """We're currently building the ELT pipeline using Airbyte Terraform and DBT. Here's the detailed instruction:
@@ -556,9 +560,7 @@ async def _run_task_body(
         container_workdir=CONTAINER_WORKDIR,
     )
 
-    # The CLI runs inside the container through the wrapper, so every tool is
-    # container-scoped. The remaining options remove web and sub-agent tools
-    # and the operator's own Claude Code settings, plugins, and MCP servers.
+    # `tools` narrows the model-visible inventory; `allowed_tools` only grants approval.
     guard = SandboxGuard()
     options = ClaudeAgentOptions(
         system_prompt=system_prompt,

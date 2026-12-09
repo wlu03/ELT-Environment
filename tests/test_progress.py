@@ -83,7 +83,7 @@ class TrainingProgressTests(unittest.IsolatedAsyncioTestCase):
                     await train.do_sync_training(start_batch=0, end_batch=5, ml_logger=self.logger)
                 self.assertIs(train.do_sync_training, training)
             self.assertEqual(self.bars[-1].n, 1)
-            self.assertTrue(self.bars[-1].disable)  # tqdm marks a closed bar disabled.
+            self.assertTrue(self.bars[-1].disable)
             self.assertEqual(self.logger.loggers, [self.sink])
 
     async def test_already_completed_resume_stays_within_step_limit(self):

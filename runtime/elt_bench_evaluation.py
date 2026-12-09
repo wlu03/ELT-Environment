@@ -1,4 +1,4 @@
-"""Run Inkling 2 Small on the upstream ELT-Bench tasks with the DuckDB verifier."""
+"""Evaluate the upstream ELT-Bench tasks with the DuckDB verifier."""
 
 from __future__ import annotations
 
@@ -138,7 +138,6 @@ def prepare_sources(root: Path, release: Path, config: dict, manifest: dict, tas
         services.pop("elt-postgres")
     if "mongodb" in config:
         mongo = services["elt-mongodb"]
-        # The fixture shares the Docker VM with Airbyte's replication workers.
         mongo["command"].extend([
             "--wiredTigerCacheSizeGB", "0.75", "--setParameter", "tcmallocReleaseRate=33554432",
         ])
@@ -237,9 +236,8 @@ def stage_task(task, release, inputs, config):
 
 
 def run_task(task, database, database_names, api_archive, client, credentials, url, output, smoke,
-             bench_runtime, row_count, label, agent="swe"):
+             bench_runtime, row_count, label, agent="swe", agent_python=None):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # The largest published fixtures exceed a fixed 25-minute sync budget.
     sync_timeout = max(1500, 600 + row_count // 10_000)
     with tempfile.TemporaryDirectory(prefix="elt-bench100-") as temporary:
         root = Path(temporary)
@@ -299,6 +297,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             result = run_probe(release=release, inputs=inputs, output=output, network=network,
                                port=port, runtime=runtime, label=label, local_root=bench_runtime.storage,
                                grader="elt_environment.elt_bench_grader", agent=agent,
+                               agent_python=agent_python,
                                agent_timeout_s=max(7200, sync_timeout + 900),
                                grader_deadline_s=max(7200, 2 * sync_timeout + 1800))
             return discard_gateway_failure(output, task.name, result, gateway)
@@ -360,6 +359,7 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--model", choices=("inkling", "inkling-mini"), default="inkling")
     parser.add_argument("--agent", choices=DUCKDB_AGENTS, default="swe")
+    parser.add_argument("--agent-python", type=Path, help="Python interpreter for the selected agent worker.")
     parser.add_argument("--runtime-namespace", help="Use a separate Docker and DuckDB namespace.")
     parser.add_argument("--parallel-with-generated", action="store_true",
                         help="Run beside the generated suite using an isolated runtime namespace.")
@@ -446,7 +446,7 @@ def main():
                         with (nullcontext() if parallel else airbyte_lease("airbyte-attempt.lock")):
                             result = run_task(task, database, database_names, api_archive, client,
                                               credentials, url, dest, args.smoke, bench_runtime,
-                                              sum(counts[task.name].values()), label, args.agent)
+                                              sum(counts[task.name].values()), label, args.agent, args.agent_python)
                         if result is None or not result["groups_discarded"]:
                             failures.pop(task.name, None)
                             print(f"{task.name}: " + ("smoke passed" if result is None else

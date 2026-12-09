@@ -58,6 +58,12 @@ python agents/openhands/run.py --destination redshift --only books --overwrite
 The `--model` flag takes a LiteLLM-style `provider/model` string
 (e.g. `anthropic/claude-opus-4-7`, `openai/gpt-4o`).
 
+OpenHands compacts rolling history after 48 events or an estimated 32,000 input
+tokens. The SDK keeps the original instructions and recent complete tool rounds
+during ordinary compaction. Generating a summary uses a model call. Each
+terminal observation waits up to two minutes without killing the command. Poll
+with an empty terminal command if it reports that the process is still running.
+
 Results go to
 `../output/openhands-<model>-<suffix>-<destination>/<db>/openhands/result.json`
 (with `stats.json` alongside), and logs go to `../logs/openhands/`.

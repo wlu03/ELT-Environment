@@ -77,6 +77,34 @@ NATIVE_TOOLS = {
 }
 
 
+_OUTPUT_PREVIEW_LIMITS = (
+    (16000, None), (8000, None), (4000, None), (1800, None),
+    (900, 8000), (400, 3200), (200, 1000),
+)
+_OUTPUT_OMITTED = "\n[… tool output shortened to fit context …]\n"
+
+
+def _preview_tool_results(messages: list, older_limit: int, recent_limit: int | None):
+    """Keep each tool message in place, preserving its identity and output edges."""
+    latest_call = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("tool_calls")),
+        len(messages) - 1,
+    )
+    for i, message in enumerate(messages):
+        limit = older_limit if i <= latest_call else recent_limit
+        content = message.get("content")
+        if message.get("role") != "tool" or limit is None or not isinstance(content, str):
+            yield message
+            continue
+        if len(content) <= limit:
+            yield message
+            continue
+        keep = limit - len(_OUTPUT_OMITTED)
+        head = keep * 2 // 3
+        tail = keep - head
+        yield {**message, "content": content[:head] + _OUTPUT_OMITTED + content[-tail:]}
+
+
 @dataclass
 class Request:
     protocol: str
@@ -84,20 +112,19 @@ class Request:
     messages: list
     tools: list
     native_tools: set[str]
-    _anthropic_tool_prefix: str | None = field(
+    _tool_id_nonce: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
-    def anthropic_tool_id(self, index: int) -> str:
-        # Renderer IDs can restart each turn. Claude Code keys history by ID.
-        if self._anthropic_tool_prefix is None:
-            self._anthropic_tool_prefix = identifier("toolu")
-        return f"{self._anthropic_tool_prefix}_{index}"
+    def new_tool_id(self, index: int, prefix: str) -> str:
+        # Renderer IDs can restart each turn. Some clients key history by ID.
+        if self._tool_id_nonce is None:
+            self._tool_id_nonce = uuid.uuid4().hex
+        return f"{prefix}_{self._tool_id_nonce}_{index}"
 
-    def render(self, renderer):
+    def render(self, renderer, *, max_input_tokens: int | None = None):
         messages = list(self.messages)
         if self.tools:
-            # Merge only the initial system messages; preserve later message order.
             system = []
             while messages and messages[0]["role"] == "system":
                 system.append(text_content(messages.pop(0)["content"]))
@@ -105,7 +132,24 @@ class Request:
                 renderer.create_conversation_prefix_with_tools(self.tools, "\n\n".join(system))
                 + messages
             )
-        return renderer.build_generation_prompt(messages)
+        observation = renderer.build_generation_prompt(messages)
+        if max_input_tokens is None or observation.length <= max_input_tokens:
+            return observation
+
+        # First shorten older outputs. Shorten the newest batch only if necessary.
+        # Never drop instructions, tool calls, results, or their ordering.
+        previous = messages
+        for older, recent in _OUTPUT_PREVIEW_LIMITS:
+            candidate = list(_preview_tool_results(messages, older, recent))
+            if candidate == previous:
+                continue
+            previous = candidate
+            compact = renderer.build_generation_prompt(candidate)
+            if compact.length <= max_input_tokens:
+                return compact
+            if compact.length < observation.length:
+                observation = compact
+        return observation
 
 
 def parse_request(protocol: str, body: dict) -> Request:
@@ -143,8 +187,6 @@ def parse_request(protocol: str, body: dict) -> Request:
             raise ValueError(f"unsupported tool type: {kind}")
     choice = body.get("tool_choice", "auto")
     if choice not in ("auto", None) and choice != {"type": "auto"}:
-        # Forced selection needs constrained decoding; pretending to enforce it
-        # would change the policy distribution recorded by the RL sampler.
         raise ValueError("only automatic tool selection is supported")
 
     if protocol == "chat":
@@ -235,7 +277,6 @@ def parse_request(protocol: str, body: dict) -> Request:
                     }
                 )
             elif kind == "reasoning":
-                # Our gateway emits no opaque/encrypted reasoning items.
                 if item.get("encrypted_content"):
                     raise ValueError("encrypted reasoning cannot be rendered")
                 messages.append(
@@ -254,12 +295,17 @@ def parse_request(protocol: str, body: dict) -> Request:
     return Request(protocol, body, messages, specs, native)
 
 
-def completion(request: Request, message: dict, input_tokens: int, output_tokens: int, *,
-               default_terminal_timeout_s: int | None = None) -> dict:
+def completion(
+    request: Request, message: dict, input_tokens: int, output_tokens: int, *,
+    default_terminal_timeout_s: int | None = None,
+    unique_chat_tool_ids: bool = False,
+) -> dict:
     content = renderers.get_text_content(message)
     calls = [tc.model_dump() for tc in message.get("tool_calls", [])]
-    for tc in calls:
-        if request.protocol != "messages":
+    for index, tc in enumerate(calls):
+        if request.protocol == "chat" and unique_chat_tool_ids:
+            tc["id"] = request.new_tool_id(index, "call")
+        elif request.protocol != "messages":
             tc["id"] = tc["id"] or identifier("call")
         fn = tc["function"]
         if default_terminal_timeout_s is not None and fn["name"] == "terminal":
@@ -291,7 +337,7 @@ def completion(request: Request, message: dict, input_tokens: int, output_tokens
         blocks.extend(
             {
                 "type": "tool_use",
-                "id": request.anthropic_tool_id(index),
+                "id": request.new_tool_id(index, "toolu"),
                 "name": tc["function"]["name"],
                 "input": json.loads(tc["function"]["arguments"]),
             }

@@ -114,6 +114,9 @@ NETWORK_NAME = "elt-docker_elt_network"
 CONTAINER_WORKDIR = "/workspace"
 AGENT_SERVER_PORT = 18000  # host port; 8000 is taken by airbyte-abctl-control-plane
 AGENT_SERVER_READY_TIMEOUT_SEC = 120  # cold start ~10s; padded for slower hosts
+HISTORY_EVENT_LIMIT = 48
+HISTORY_TOKEN_TARGET = 32_000
+TERMINAL_OBSERVATION_WAIT_SECONDS = 120
 
 SYSTEM_PROMPT_TEMPLATE = """You are a data engineer skilled in databases, SQL, and building ELT pipelines.
 
@@ -133,6 +136,12 @@ This task is divided into two stages:
 
 First, you should _always_ include a general thought about what you're going to do next.
 Then issue the corresponding tool call. Wait for the tool result before continuing with more discussion and commands.
+
+Use targeted file ranges, schema fields, or row previews so earlier tool
+results leave room for both stages. If you pipe a validation command through
+`head` or `tail`, preserve the command's failure status with `set -o pipefail`.
+If a terminal observation says a command is still running, poll it with an
+empty terminal command before retrying Terraform, dbt, or any other job.
 """
 
 TASK_INSTRUCTION = """We're currently building the ELT pipeline using Airbyte Terraform and DBT. Here's the detailed instruction:
@@ -338,6 +347,30 @@ class TrajectoryRecorder:
 
 # ---------- the main loop ----------
 
+def build_agent(model: str, api_key: str, system_prompt: str) -> Agent:
+    agent_llm = LLM(model=model, api_key=api_key, usage_id="agent")
+    condenser_llm = LLM(model=model, api_key=api_key, usage_id="condenser")
+    return Agent(
+        llm=agent_llm,
+        tools=[
+            Tool(name="file_editor"),
+            Tool(
+                name="terminal",
+                params={"max_observation_wait_seconds": TERMINAL_OBSERVATION_WAIT_SECONDS},
+            ),
+            Tool(name="grep"),
+            Tool(name="glob"),
+        ],
+        system_prompt=system_prompt,
+        condenser=LLMSummarizingCondenser(
+            llm=condenser_llm,
+            max_size=HISTORY_EVENT_LIMIT,
+            max_tokens=HISTORY_TOKEN_TARGET,
+            keep_first=2,
+        ),
+    )
+
+
 async def run_task(
     db: str,
     destination: str,
@@ -441,26 +474,7 @@ async def _run_task_body(
         network=NETWORK_NAME,
         container_workdir=CONTAINER_WORKDIR,
     )
-    # The agent and the condenser each register their LLM in the agent-server's
-    # LLM registry. Distinct `usage_id`s are required — sharing the default
-    # makes the second registration fail with "Usage ID 'default' already
-    # exists in registry."
-    agent_llm = LLM(model=model, api_key=api_key, usage_id="agent")
-    condenser_llm = LLM(model=model, api_key=api_key, usage_id="condenser")
-
-    # All four tools execute inside the container, sandboxed to /workspace
-    # by the bind-mount. There is no host-side execute_bash exposed.
-    agent = Agent(
-        llm=agent_llm,
-        tools=[
-            Tool(name="file_editor"),
-            Tool(name="terminal"),
-            Tool(name="grep"),
-            Tool(name="glob"),
-        ],
-        system_prompt=system_prompt,
-        condenser=LLMSummarizingCondenser(llm=condenser_llm, max_size=240, keep_first=4)
-    )
+    agent = build_agent(model, api_key, system_prompt)
 
     recorder = TrajectoryRecorder()
 

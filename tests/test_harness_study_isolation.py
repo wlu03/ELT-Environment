@@ -5,10 +5,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from elt_environment.agent_worker import run_sdk
+from elt_environment.agent_worker import DUCKDB_AGENTS, SHORTLIST_AGENTS, run_sdk
+from elt_environment.runner import AGENTS
 
 
 class HarnessStudyIsolationTests(unittest.IsolatedAsyncioTestCase):
+    def test_fixed_arm_registers_five_legacy_and_five_additional_harnesses(self):
+        legacy = ("spider", "swe", "openhands", "codex", "claude")
+        new = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents")
+        self.assertEqual(AGENTS, legacy + new)
+        self.assertEqual(SHORTLIST_AGENTS, new)
+        self.assertCountEqual(DUCKDB_AGENTS, AGENTS)
+
     async def test_reset_failure_blocks_even_a_legacy_runner_that_would_catch_it(self):
         prepare = Mock(side_effect=RuntimeError("fixture reset failed"))
         body = AsyncMock()

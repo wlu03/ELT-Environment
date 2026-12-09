@@ -613,7 +613,11 @@ class Agent:
                 input=run_action,
                 timeout=self.tools.config.execution_timeout,
                 set_last_action=True,
-                check="raise" if self._always_require_zero_exit_code else "ignore",
+                check=(
+                    "raise" if self._always_require_zero_exit_code
+                    else "feedback" if self.tools.config.report_shell_failures
+                    else "ignore"
+                ),
             )
         except CommandTimeoutError:
             try:

@@ -117,7 +117,6 @@ def copy_member(archive: ZipFile, member: str, output: Path) -> None:
 
 def write_records(csv_file, output: Path, *, for_mongo: bool = False, stringify_loyalty=False):
     """Preserve the upstream pandas CSV interpretation for REST and MongoDB."""
-    # The largest REST fixture is parsed once here instead of once per API call.
     frame = pd.read_csv(csv_file).replace({np.nan: None})
     output.parent.mkdir(parents=True, exist_ok=True)
     if for_mongo:

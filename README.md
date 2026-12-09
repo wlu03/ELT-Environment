@@ -3,7 +3,7 @@
 This is the fixed-and-expanded arm. See the [paired evaluation protocol](docs/harness-tax.md)
 for the matching original-harness control and how to compare results.
 
-Run ELT-Bench agents with a model served by Tinker and train on multi-turn trajectories. The original agents keep their prompts, tools and execution loops the same. The fastest start to this is to use `agent=codex`. This select the type of framework to use. 
+Run ELT-Bench agents with a model served by Tinker and train on multi-turn trajectories.
 
 ## Setup
 
@@ -29,14 +29,15 @@ TINKER_PROJECT_ID=urprojectid
 
 Agent choices:
 
-- `spider`: original Spider PromptAgent and Snowflake tools; image `elt_agent-image`.
+- `spider`: Spider PromptAgent. Uses `elt-swe-duckdb` for DuckDB or `elt_agent-image` for Snowflake.
 - `swe`: original SWE-agent framework and `elt_fc.yaml`; image `elt-swe`.
-- `codex`: original OpenAI Agents SDK runner; image `elt-swe`.
+- `codex`: OpenAI Agents SDK. Uses `elt-swe-duckdb` for DuckDB or `elt-swe` for cloud targets.
 - `claude`: original Claude Agent SDK runner; image `elt-swe-claude`.
 - `openhands`: OpenHands 1.66.0 with its condenser. See the [worker and image setup](agents/openhands/README.md).
 - `pi`, `mini-swe`, `opencode`, `codex-cli`, `deep-agents`: additional DuckDB solvers. See the [shortlist setup and model-free smoke test](agents/harnesses/README.md).
 
-The original agents other than Spider support Snowflake, Databricks and Redshift.
+All five ELT-Bench agents support DuckDB. On cloud targets, Spider supports
+Snowflake and the other four support Snowflake, Databricks and Redshift.
 The additional shortlist solvers are DuckDB-only.
 
 
@@ -57,6 +58,8 @@ The additional shortlist solvers are DuckDB-only.
 - `max_turns` bounds model calls per attempt, including condenser calls.
 - `max_steps` bounds training updates. 
 - `max_tokens` applies to each sampled reply.
+- The bridge shortens older structured tool outputs only when the rendered
+  input would overflow the context window. It keeps tool IDs and message order.
 
 Training shows an overall progress bar with completed steps, elapsed time and
 estimated time remaining, alongside the per-batch sampling bar. It respects
@@ -72,15 +75,15 @@ Claude and OpenHands call the model from their containers. Set
 reachable from the configured Docker network. Each bridge requires a random
 per-attempt token. Real provider keys and the Tinker key are not passed to workers.
 
-The original runners reset the configured warehouse namespace. Attempts sharing
+The cloud runners reset the configured warehouse namespace. Attempts sharing
 an `inputs_root` are serialized using a host file lock, through grading and cleanup.
 Use one installed input root per runtime; separate hosts need separate runtime
 resources. Parallel warehouse provisioning is not implemented.
 
 ### DuckDB development target
 
-Use `agent=swe` and replace the warehouse section of both the task's public
-config and installed development config with:
+For custom bundles, set the warehouse section of both the task's public
+config and installed development config to:
 
 ```yaml
 duckdb:
@@ -97,7 +100,8 @@ workspace and source settings in the installed development config.
 Install the scoped workspace credentials and seed development data before
 running a probe. The public bundle contains task inputs and templates.
 
-Build the DuckDB solver image from the existing `elt-swe` image.
+Build the common DuckDB solver image for SWE-agent, Codex and Spider from
+the existing `elt-swe` image.
 
 ```bash
 docker build -t elt-swe-duckdb -f agents/SWE-agent/docker/elt-swe/DuckDB.Dockerfile agents/SWE-agent/docker/elt-swe
@@ -125,6 +129,9 @@ From this directory, run one task using the same Tinker setup as the other harne
 
 Here `claude` selects the agent harness, not the model. Inkling inference
 uses Tinker through the per-attempt model relay, without an Anthropic API key.
+Both evaluator scripts also accept `--agent codex` or `--agent spider` and
+`--agent-python /path/to/worker/bin/python`. See the
+[paired setup](docs/harness-tax.md#setup-and-run) for worker requirements.
 
 Set `duckdb_local_root` to a dedicated host directory mounted as `/local` in
 the Airbyte destination worker. The host user and the Airbyte worker need

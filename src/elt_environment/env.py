@@ -129,7 +129,6 @@ class EltEnv(Env):
         with logtree.scope_header("Policy Response"):
             logtree.log_formatter(ConversationFormatter(messages=[message]))
         if message.get("unparsed_tool_calls") or not termination.is_clean:
-            # Older Cookbook releases omit sampled stop reasons from step().
             if stop_reason is None and len(action) >= self.agent.max_tokens:
                 return await self._grade_workspace(budget=True, truncated=True)
             return await self._handle_format_error()
@@ -137,6 +136,7 @@ class EltEnv(Env):
             reply = completion(
                 self.pending.request, message, self.pending.observation.length, len(action),
                 default_terminal_timeout_s=60 if self.agent.agent == "openhands" else None,
+                unique_chat_tool_ids=self.agent.agent == "openhands",
             )
         except (ValueError, TypeError):
             return await self._handle_format_error()
@@ -176,7 +176,9 @@ class EltEnv(Env):
                 "content": "Your previous response could not be parsed. No tool call ran. "
                            "Send the next tool call with complete, valid JSON, including every closing brace.",
             }
-            observation = replace(request, messages=[*request.messages, correction]).render(self.renderer)
+            observation = replace(request, messages=[*request.messages, correction]).render(
+                self.renderer, max_input_tokens=self.agent.context_length - self.agent.max_tokens,
+            )
             if observation.length + self.agent.max_tokens <= self.agent.context_length:
                 self.pending.observation = observation
                 self.format_retries += 1
@@ -197,8 +199,6 @@ class EltEnv(Env):
         if self.format_retries:
             metrics["format_retries"] = float(self.format_retries)
         try:
-            # Stop the solver before collecting files. An incomplete model turn
-            # has not been sent to the tool executor.
             await self.session.stop_worker()
             if self.agent.agent == "swe" and (status := self.session.swe_exit_status()):
                 metrics[f"solver_exit_status/{status}"] = 1.0
@@ -215,8 +215,6 @@ class EltEnv(Env):
             try:
                 outcome = await asyncio.shield(grading)
             except asyncio.CancelledError:
-                # A grader thread cannot be cancelled. Keep the runtime lease
-                # until it returns before allowing another warehouse reset.
                 await grading
                 raise
             reward = require_tinker_reward(outcome)

@@ -36,6 +36,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 AGENTS = ("spider", "swe", "openhands", "codex", "claude", *SHORTLIST_AGENTS)
 DUCKDB_SDK_AGENTS = frozenset({"claude", "openhands"})
 DUCKDB_RELAY_AGENTS = DUCKDB_SDK_AGENTS.union(SHORTLIST_AGENTS)
+DUCKDB_ARTIFACT_AGENTS = DUCKDB_RELAY_AGENTS.union(("codex", "spider"))
 IMAGES = {
     "spider": "elt_agent-image",
     "swe": "elt-swe",
@@ -48,7 +49,7 @@ MODULES = {
     "swe": ("sweagent", "swerex", "litellm", "yaml"),
     "codex": ("agents", "openai", "yaml"),
     "claude": ("claude_agent_sdk", "yaml"),
-    "openhands": ("openhands.sdk", "openhands.tools", "lmnr", "yaml"),
+    "openhands": ("openhands.sdk", "openhands.tools", "yaml"),
     **dict.fromkeys(SHORTLIST_AGENTS, ()),  # Dependencies are in the toolchain image.
 }
 
@@ -69,8 +70,6 @@ class AgentConfig:
     max_tokens: int = 10240
     context_length: int = 65536
     timeout_s: float = 7200
-    # Container calls must reach the host bridge. Linux hosts may supply a
-    # gateway IP; Docker Desktop resolves host.docker.internal automatically.
     bridge_bind_host: str = "127.0.0.1"
     bridge_container_host: str = "host.docker.internal"
 
@@ -89,7 +88,6 @@ class AgentConfig:
 
 
 def worker_environment() -> dict[str, str]:
-    # No inherited provider/cloud keys, user PYTHONPATH, or Tinker credentials.
     names = (
         "PATH",
         "LANG",
@@ -162,8 +160,8 @@ def duckdb_storage_root(config: AgentConfig) -> Path:
 def validate_input(config: AgentConfig, task):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", task.task_id):
         raise ValueError("task id must be a single safe path component")
-    if config.agent == "spider" and task.destination != "snowflake":
-        raise ValueError("the original Spider tools support Snowflake only")
+    if config.agent == "spider" and task.destination not in {"snowflake", "duckdb"}:
+        raise ValueError("Spider supports DuckDB and Snowflake only")
     if config.agent in SHORTLIST_AGENTS and task.destination != "duckdb":
         raise ValueError(f"agent={config.agent} currently supports DuckDB only")
     if task.destination == "duckdb":
@@ -188,7 +186,6 @@ def validate_input(config: AgentConfig, task):
     serialized = json.dumps(values)
     if "<" in serialized and ">" in serialized:
         raise ValueError(f"install runtime credentials before running {task.task_id}")
-    # Schemas and the requested output must match the frozen grading task.
     for name in ("data_model.yaml", "schemas"):
         public = task.public_dir / name
         installed = source / name
@@ -345,7 +342,10 @@ def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: b
 class AgentSession:
     def __init__(self, task, renderer, config: AgentConfig):
         self.task, self.config = task, config
-        self.bridge = Bridge(renderer, bind_host=config.bridge_bind_host)
+        self.bridge = Bridge(
+            renderer, bind_host=config.bridge_bind_host,
+            max_input_tokens=config.context_length - config.max_tokens,
+        )
         self.process = None
         self.done = None
         self.lock = None
@@ -362,8 +362,6 @@ class AgentSession:
         validate_input(self.config, self.task)
         attempts = Path(self.config.attempts_root).resolve()
         attempts.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # Cross-process lock: upstream runners reset shared warehouse schemas.
-        # Hold it through grading and cleanup, not just during initialization.
         lock_path = Path(self.config.inputs_root).resolve() / ".tinker-runtime.lock"
         self.lock = lock_path.open("a")
         while True:
@@ -380,7 +378,6 @@ class AgentSession:
             self.duckdb_storage = Path(
                 tempfile.mkdtemp(prefix="elt-duckdb-", dir=duckdb_storage_root(self.config))
             )
-            # The Airbyte worker has a different UID on Docker Desktop.
             self.duckdb_storage.chmod(0o733)
             staged = self.root / "inputs"
             stage_duckdb_input(
@@ -421,7 +418,6 @@ class AgentSession:
         spec_file.write_text(json.dumps(spec))
         spec_file.chmod(0o600)
         self.log = (self.root / "worker.log").open("wb")
-        # Run the standalone file so the worker does not need Tinker installed.
         self.process = await asyncio.create_subprocess_exec(
             self.config.python,
             str(Path(__file__).with_name("agent_worker.py")),
@@ -495,7 +491,7 @@ class AgentSession:
         return submission_artifact(
             self.workspace, self.snapshot,
             swe=self.config.agent == "swe", duckdb=self.task.destination == "duckdb",
-            sdk_agent=self.config.agent in DUCKDB_RELAY_AGENTS,
+            sdk_agent=self.config.agent in DUCKDB_ARTIFACT_AGENTS,
         )
 
     def duckdb_replay_receipt(self) -> dict:
@@ -528,7 +524,6 @@ class AgentSession:
             except ProcessLookupError:
                 pass
         for container_name in filter(None, (self.container_name, self.model_relay_name)):
-            # The upstream finally block may not run after cancellation.
             process = await asyncio.create_subprocess_exec(
                 "docker",
                 "rm",
@@ -544,8 +539,6 @@ class AgentSession:
                 await process.wait()
                 raise AgentFault("container_cleanup_failed")
             if process.returncode != 0:
-                # A container already removed by the runner is fine; a still
-                # running one or an unreachable daemon must stop the run.
                 check = await asyncio.create_subprocess_exec(
                     "docker",
                     "ps",
