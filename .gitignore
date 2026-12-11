@@ -16,6 +16,7 @@ attempts/
 checkpoints/
 rollouts/
 logs/
+outputs/
 /testing/
 
 # Local task inputs, including evaluator-private data.

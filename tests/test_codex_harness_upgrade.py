@@ -187,6 +187,42 @@ class CodexShellTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(two["outcome"]["type"], "timeout")
         self.assertIn("TIMEOUT", two["stderr"])
 
+    @unittest.skipUnless(importlib.util.find_spec("tinker_cookbook"), "bridge dependencies unavailable")
+    async def test_real_sdk_executes_separate_actions_when_renderer_reuses_id(self):
+        from elt_environment.protocol import call, completion, parse_request
+
+        requests = []
+
+        async def responder(http_request):
+            body = json.loads(http_request.content)
+            requests.append(body)
+            request = parse_request("responses", body)
+            turn = len(requests)
+            message = {"role": "assistant", "content": "Done"}
+            if turn <= 2:
+                message = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [call("shell", {"commands": [f"action {turn}"]}, "functions.shell:0")],
+                }
+            return httpx.Response(200, json=completion(request, message, 100, 1))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(responder)) as transport:
+            provider = AsyncOpenAI(api_key="offline-test", base_url="https://sdk.fixture.invalid/v1",
+                                   http_client=transport, max_retries=0)
+            model = OpenAIResponsesModel("fixture-model", openai_client=provider)
+            agent = Agent(name="fixture", model=model, tools=[codex.make_shell_tool("fixture")])
+            executor = AsyncMock(side_effect=[(0, "first result", ""), (0, "second result", "")])
+            with patch.object(codex, "_docker_exec", new=executor):
+                result = await Runner.run(agent, "Start", run_config=RunConfig(tracing_disabled=True))
+
+        self.assertEqual(result.final_output, "Done")
+        self.assertEqual([entry.args[1][-1] for entry in executor.await_args_list], ["action 1", "action 2"])
+        outputs = [item for item in requests[-1]["input"] if item.get("type") == "shell_call_output"]
+        self.assertEqual(len({output["call_id"] for output in outputs}), 2)
+        self.assertEqual([output["output"][0]["stdout"] for output in outputs],
+                         ["first result", "second result"])
+
     @unittest.skipUnless(
         os.environ.get("ELT_TEST_CODEX_DOCKER") == "1" and shutil.which("docker"),
         "set ELT_TEST_CODEX_DOCKER=1 to use the local elt-swe image",

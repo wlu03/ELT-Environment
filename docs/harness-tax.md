@@ -32,7 +32,7 @@ cloud entrypoints for the paired evaluation.
 Use the existing worktrees or check out both branches in a fresh clone. Use
 one immutable ELT-Bench source and one asset directory for both. The starting
 benchmark snapshot is the ELT-Bench commit in the table plus the shared
-task-input patch below. Use ELT-taskgen at `8f6fd26688ea99336d833027aa95000229ffacf0`
+task-input patch below. Use ELT-taskgen at `45a43311e67e130f8bafd58f24dca9385bd0f53b`
 and ELT-Eval at `c485a2e715bbb2557babb80b4500bd7d8baee1a4`. Pin the same
 Airbyte/connector versions and DuckDB toolchain for all paired runs.
 
@@ -71,6 +71,14 @@ checkout has the shortlist build and smoke instructions in
 Use the fixed checkout's Claude SDK pin (0.2.160) on both arms without changing
 the original runner files. The tool menu, structured-output compaction, and
 other reliability fixes are part of the fixed arm only.
+
+For Inkling 2 Mini, use the same H200k-compatible bridge dependencies in both
+coordinator environments. The fixed checkout locks these versions. Install the
+same versions into the original checkout's coordinator when running a pair.
+
+```bash
+uv pip install --python .venv/bin/python tinker==0.38.0 tinker-cookbook==0.7.1 tml-renderers==0.4.2
+```
 
 All five legacy harnesses use the built-in DuckDB evaluator on the fixed arm.
 The published original arm can pair SWE-agent, Claude, and OpenHands on
@@ -132,3 +140,17 @@ estimates of a paired fix effect.
   unscored outcomes with their reasons, separately from graded failures.
 - Describe the result as the effect of the whole harness change. Isolate
   individual bugs with a one-change ablation if claiming their separate effects.
+
+## Warehouse replay checks
+
+Replay the same frozen input through each warehouse, using the same logical
+transformations. In DuckDB, project typed fields from the connector's JSON
+`_airbyte_data` column in `<schema>._airbyte_raw_<stream>`. For example,
+`human_resources` loads raw `employee`, `position`, and `location` streams
+and the JSON keys preserve their source spelling.
+
+Record both official stage grades and compare the exported marts with
+`ELT-taskgen/tools/elt_bench/compare_replays.py`. Declare numeric columns from
+the task schema. Use the same frozen gold set for every backend in a pair and
+record differences if published vendor references disagree. The `trains`
+reference covers one frozen input population across the four warehouses.
