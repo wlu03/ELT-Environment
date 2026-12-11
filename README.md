@@ -196,15 +196,12 @@ docker save local/elt-source-postgres:3.8.5-bounded-fetch \
   | docker exec -i airbyte-abctl-control-plane ctr -n k8s.io images import -
 ```
 
-After `uv sync`, install the Inkling evaluation dependencies into a separate
-directory and add it to `PYTHONPATH` for this run.
+Install the locked Inkling dependencies in the coordinator environment, then
+start the launcher with the ELT-taskgen runtime environment.
 
 ```bash
-uv pip install --python .venv/bin/python --target .state/elt-bench-100/tinker --no-deps \
-  tinker==0.38.0 tinker-cookbook==0.6.0 tml-renderers==0.4.2
-
-PYTHONPATH="$PWD/.state/elt-bench-100/tinker" ../ELT-taskgen/.venv/bin/python \
-  runtime/elt_bench_evaluation.py
+uv sync --locked
+../ELT-taskgen/.venv/bin/python runtime/elt_bench_evaluation.py
 ```
 
 Pass `--task-id trains` to run one task. Reuse the output directory to skip

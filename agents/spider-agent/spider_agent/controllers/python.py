@@ -8,9 +8,28 @@ import os
 import ast
 import tempfile
 import platform
+import shlex
 from spider_agent.agent.sql_template import LOCAL_SQL_TEMPLATE, BQ_GET_TABLES_TEMPLATE, BQ_GET_TABLE_INFO_TEMPLATE, BQ_SAMPLE_ROWS_TEMPLATE, BQ_EXEC_SQL_QUERY_TEMPLATE
 from spider_agent.agent.sql_template import SF_EXEC_SQL_QUERY_TEMPLATE, SF_GET_TABLE_INFO_TEMPLATE, SF_GET_TABLES_TEMPLATE, SF_SAMPLE_ROWS_TEMPLATE
 logger = logging.getLogger("spider_agent.pycontroller")
+
+
+def _is_standalone_cd(command: str) -> bool:
+    command = command.strip()
+    if "\n" in command or "\r" in command:
+        return False
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    if not words or words[0] != "cd":
+        return False
+    if any(word and all(c in lexer.punctuation_chars for c in word) for word in words[1:]):
+        return False
+    return len(words) <= 2 or (len(words) == 3 and words[1] in {"--", "-L", "-P"})
 
 
 class PythonController:
@@ -79,20 +98,29 @@ class PythonController:
         return self.execute_command(command)
     
     def execute_command(self, command: str):
+        # Only a standalone cd changes the directory of the next tool call.
+        # A compound command runs in its one-shot shell like any other command.
+        change_directory = _is_standalone_cd(command)
+        if change_directory:
+            command = (
+                command.rstrip() + "\n"
+                'cd_status=$?\nif (( cd_status )); then exit "$cd_status"; fi\npwd -P'
+            )
         cmd = ["bash", "-c", command]
         exit_code, output = self.container.exec_run(cmd, workdir=self.work_dir)
+        text = output.decode("utf-8", errors="ignore")
+        observation = text.strip()
+        if exit_code:
+            return f"[exit code {exit_code}]\n{observation}" if observation else f"[exit code {exit_code}]"
         ## can't create a new python environment in the container, eg. python3 -m venv /path/to/venv
         if "venv" in command:
             return "Creating a new python environment is not allowed in the container. You can use 'pip install' to install the required packages."
-        is_cd_flag = command.strip().startswith("cd ")
-        if is_cd_flag:
-            changed = command[command.index("cd ") + 3:].strip()
-            if "&&" in changed:
-                changed = changed[:changed.index("&&")].strip()
-            self.work_dir = self.update_working_directory(self.work_dir, changed)
-            return f"The command to change directory to {self.work_dir} is executed successfully."
-        
-        return output.decode("utf-8", errors="ignore").strip()
+        if change_directory:
+            new_directory = text.rstrip("\r\n").rsplit("\n", 1)[-1]
+            if new_directory.startswith("/"):
+                self.work_dir = new_directory
+                return f"The command to change directory to {self.work_dir} is executed successfully."
+        return observation
 
     def _file_exists(self, file_path: str) -> bool:
         check_command = f"test -f {file_path} && echo 'exists' || echo 'not exists'"

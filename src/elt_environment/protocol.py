@@ -303,7 +303,9 @@ def completion(
     content = renderers.get_text_content(message)
     calls = [tc.model_dump() for tc in message.get("tool_calls", [])]
     for index, tc in enumerate(calls):
-        if request.protocol == "chat" and unique_chat_tool_ids:
+        if request.protocol == "responses" or (
+            request.protocol == "chat" and unique_chat_tool_ids
+        ):
             tc["id"] = request.new_tool_id(index, "call")
         elif request.protocol != "messages":
             tc["id"] = tc["id"] or identifier("call")
