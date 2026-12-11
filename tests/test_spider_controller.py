@@ -1,12 +1,11 @@
 """Regression tests for the Spider shell controller's execution receipt."""
 
 import importlib.util
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock, patch
-
 
 SPIDER = Path(__file__).resolve().parents[1] / "agents" / "spider-agent"
 
