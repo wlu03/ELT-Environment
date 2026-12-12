@@ -33,6 +33,7 @@ from tinker_cookbook.utils import logtree
 from tinker_cookbook.utils.logtree_formatters import ConversationFormatter
 
 from elt_environment.admission import admit_tasks
+from elt_environment.agent_worker import UNIQUE_CHAT_TOOL_ID_AGENTS
 from elt_environment.grading import GraderConfig, grade_artifact
 from elt_environment.outcomes import DiscardGroupSignal, GraderOutcome, require_tinker_reward
 from elt_environment.protocol import completion
@@ -136,7 +137,7 @@ class EltEnv(Env):
             reply = completion(
                 self.pending.request, message, self.pending.observation.length, len(action),
                 default_terminal_timeout_s=60 if self.agent.agent == "openhands" else None,
-                unique_chat_tool_ids=self.agent.agent == "openhands",
+                unique_chat_tool_ids=self.agent.agent in UNIQUE_CHAT_TOOL_ID_AGENTS,
             )
         except (ValueError, TypeError):
             return await self._handle_format_error()

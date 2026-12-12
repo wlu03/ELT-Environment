@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from aiohttp import web
 
-from elt_environment.agent_worker import SHORTLIST_AGENTS
+from elt_environment.agent_worker import SHORTLIST_AGENTS, UNIQUE_CHAT_TOOL_ID_AGENTS
 from elt_environment.elt_bench_grader import compare_marts
 from elt_environment.protocol import call, completion, text_content
 from elt_environment.runner import AgentConfig, AgentFault, AgentSession, PROJECT_ROOT
@@ -84,7 +84,43 @@ VERBOSE_BUILD = BUILD + " && python -c " + shlex.quote(
 )
 
 
+async def minimax_model_reply(session: AgentSession):
+    wire_ids = []
+    for command in (BUILD, "printf 'elt-minimax-history-complete\\n'"):
+        pending = await session.next_request()
+        if pending is None or pending.request.protocol != "chat":
+            raise AssertionError("MiniMax Code did not make the expected Chat Completions request")
+        shell = action(pending.request, command, "functions.run_code:0")
+        if shell is None:
+            raise AssertionError("MiniMax Code did not expose programmatic tool calling")
+        reply = completion(
+            pending.request, {"role": "assistant", "content": "", "tool_calls": [shell]},
+            pending.observation.length, 20,
+            unique_chat_tool_ids="minimax-code" in UNIQUE_CHAT_TOOL_ID_AGENTS,
+        )
+        wire_ids.append(reply["choices"][0]["message"]["tool_calls"][0]["id"])
+        pending.reply.set_result(reply)
+
+    pending = await session.next_request()
+    if pending is None or len(set(wire_ids)) != 2:
+        raise AssertionError("MiniMax Code did not preserve two independent tool calls")
+    observed = {message.get("tool_call_id"): text_content(message.get("content"))
+                for message in pending.request.messages if message["role"] == "tool"}
+    for tool_id, marker in zip(wire_ids, ("elt-fixture-complete", "elt-minimax-history-complete"), strict=True):
+        if marker not in observed.get(tool_id, ""):
+            raise AssertionError(f"MiniMax Code lost the {marker} observation")
+    pending.reply.set_result(completion(
+        pending.request, {"role": "assistant", "content": "ELT fixture"},
+        pending.observation.length, 20,
+    ))
+    if await session.next_request() is not None:
+        raise AssertionError("MiniMax Code did not finish the scripted conversation")
+
+
 async def model_reply(session: AgentSession, agent: str):
+    if agent == "minimax-code":
+        await minimax_model_reply(session)
+        return
     tool_sent = False
     tool_returned = False
     offload_read = False

@@ -42,6 +42,7 @@ SHORTLIST_AGENTS = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents", "m
 DUCKDB_AGENTS = ("swe", "openhands", "claude", "codex", "spider", *SHORTLIST_AGENTS)
 SHORTLIST_IMAGE = "elt-duckdb-shortlist:20261208"
 MINIMAX_CODE_IMAGE = "elt-minimax-code-duckdb:0.8.5"
+UNIQUE_CHAT_TOOL_ID_AGENTS = frozenset({"openhands", "minimax-code"})
 SHORTLIST_RESULT_PREFIX = "ELT_HARNESS_RESULT "
 OPENHANDS_RELEASE = "1.66.0"
 OPENHANDS_DUCKDB_IMAGE = f"elt-openhands-duckdb:{OPENHANDS_RELEASE}"
