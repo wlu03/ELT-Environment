@@ -5,17 +5,27 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from elt_environment.agent_worker import DUCKDB_AGENTS, SHORTLIST_AGENTS, run_sdk
-from elt_environment.runner import AGENTS
+from elt_environment.agent_worker import (
+    DUCKDB_AGENTS,
+    MINIMAX_CODE_IMAGE,
+    SHORTLIST_AGENTS,
+    SHORTLIST_IMAGE,
+    run_sdk,
+)
+from elt_environment.runner import AGENTS, AgentConfig, agent_image
 
 
 class HarnessStudyIsolationTests(unittest.IsolatedAsyncioTestCase):
-    def test_fixed_arm_registers_five_legacy_and_five_additional_harnesses(self):
+    def test_fixed_arm_registers_legacy_and_additional_harnesses(self):
         legacy = ("spider", "swe", "openhands", "codex", "claude")
-        new = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents")
+        new = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents", "minimax-code")
         self.assertEqual(AGENTS, legacy + new)
         self.assertEqual(SHORTLIST_AGENTS, new)
         self.assertCountEqual(DUCKDB_AGENTS, AGENTS)
+
+    def test_minimax_code_uses_its_own_image(self):
+        self.assertEqual(agent_image(AgentConfig(agent="minimax-code"), "duckdb"), MINIMAX_CODE_IMAGE)
+        self.assertEqual(agent_image(AgentConfig(agent="pi"), "duckdb"), SHORTLIST_IMAGE)
 
     async def test_reset_failure_blocks_even_a_legacy_runner_that_would_catch_it(self):
         prepare = Mock(side_effect=RuntimeError("fixture reset failed"))

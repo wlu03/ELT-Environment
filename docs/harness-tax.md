@@ -5,12 +5,13 @@
 | `harness-tax/original-elt-bench` | The five original runtimes, copied from the committed sibling `ELT-Bench/` at `55dcefcca9e51173c7871aca84c54b09f0137091`. |
 | `harness-tax/fixed-and-new` | The corrected five and five additional DuckDB clients. |
 
-The fixed-and-new arm registers **10 harnesses**:
+The original fixed-and-new run uses **10 harnesses**.
 
 - Fixed legacy runners: `spider`, `swe`, `openhands`, `codex` (Agents SDK), `claude`.
 - New DuckDB clients: `pi`, `mini-swe`, `opencode`, `codex-cli`, `deep-agents`.
 
-All ten are available through the fixed branch's DuckDB evaluator.
+The DuckDB evaluator also supports `minimax-code` for a separate run using
+the same task inputs and verifier. See the [shortlist build instructions](../agents/harnesses/README.md).
 
 The control retains the original bodies, configs, wrappers, and requirement
 files in the five runner directories. It does not include cached Python

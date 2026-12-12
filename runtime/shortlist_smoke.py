@@ -59,6 +59,12 @@ def action(request, command: str, call_id: str = "fixture-call"):
         if name != "shell":
             args.pop("timeout")
         return call(name, {key: value for key, value in args.items() if key in properties}, call_id)
+    if any(tool["name"] == "run_code" for tool in request.tools):
+        args = json.dumps({"command": command, "description": "Build the fixture dbt model"})
+        return call("run_code", {
+            "code": f"const result = await tools.bash({args}); return result.output;",
+            "description": "Build the fixture dbt model",
+        }, call_id)
     return None
 
 

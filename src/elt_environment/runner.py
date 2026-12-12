@@ -23,11 +23,17 @@ from pathlib import Path
 
 import yaml
 
-from elt_environment.bridge import Bridge
 from elt_environment.agent_worker import (
-    DUCKDB_AGENTS, OPENHANDS_DUCKDB_IMAGE, OPENHANDS_RELEASE, SHORTLIST_AGENTS, SHORTLIST_IMAGE,
-    SWE_RUNTIME_FAILURES, SWE_STARTUP_FAILURES,
+    DUCKDB_AGENTS,
+    MINIMAX_CODE_IMAGE,
+    OPENHANDS_DUCKDB_IMAGE,
+    OPENHANDS_RELEASE,
+    SHORTLIST_AGENTS,
+    SHORTLIST_IMAGE,
+    SWE_RUNTIME_FAILURES,
+    SWE_STARTUP_FAILURES,
 )
+from elt_environment.bridge import Bridge
 from elt_environment.duckdb_target import stage_duckdb_input, validate_duckdb_workspace
 
 logger = logging.getLogger(__name__)
@@ -140,7 +146,8 @@ def preflight(config: AgentConfig, tasks=(), *, docker: bool = True):
 
 def agent_image(config: AgentConfig, destination: str | None = None) -> str:
     if config.agent in SHORTLIST_AGENTS:
-        return config.image or SHORTLIST_IMAGE
+        default = MINIMAX_CODE_IMAGE if config.agent == "minimax-code" else SHORTLIST_IMAGE
+        return config.image or default
     if destination == "duckdb" and config.agent == "openhands":
         return config.image or OPENHANDS_DUCKDB_IMAGE
     if destination == "duckdb" and config.agent == "claude":

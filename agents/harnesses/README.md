@@ -1,6 +1,6 @@
 # DuckDB harness shortlist
 
-The five new solvers run in the same private DuckDB task environment as the
+The shortlist solvers run in the same private DuckDB task environment as the
 existing SWE-agent, OpenHands, and Claude Agent SDK solvers. The task sources,
 Airbyte gateway, artifact collection, and benchmark graders stay the same.
 `codex-cli` is the actual CLI. It is distinct from the original `codex`
@@ -13,6 +13,7 @@ OpenAI Agents SDK runner.
 | `opencode` | OpenCode 2.4.6, direct shell/file tools | Chat Completions |
 | `codex-cli` | Codex CLI 0.175.0 with ordinary JSON shell tools | Responses |
 | `deep-agents` | Deep Agents 0.7.46 with context offloading and no subagents | Chat Completions |
+| `minimax-code` | MiniMax Code 0.8.5 with the headless CLI and programmatic tool calling | Chat Completions |
 
 ## Build and verify
 
@@ -20,6 +21,7 @@ From the `ELT-Environment` root, with the existing `elt-swe-duckdb` image built:
 
 ```bash
 docker build -t elt-duckdb-shortlist:20261208 -f agents/harnesses/Dockerfile agents
+docker build -t elt-minimax-code-duckdb:0.8.5 -f agents/harnesses/MiniMax.Dockerfile agents/harnesses
 .venv/bin/python runtime/shortlist_smoke.py
 ```
 
@@ -41,8 +43,8 @@ accept the agent IDs above. Select a fresh output directory for each harness.
 
 ```bash
 ../ELT-taskgen/.venv/bin/python runtime/elt_bench_evaluation.py \
-  --agent deep-agents --model inkling-mini --task-id trains \
-  --output .state/deep-agents-inkling-mini-pilot
+  --agent minimax-code --model inkling-mini --task-id trains \
+  --output .state/minimax-code-inkling-mini-pilot
 ```
 
 `--model inkling-mini` is Inkling 2 Mini. `--model inkling` is Inkling 2 Small.
@@ -57,3 +59,9 @@ profile is derived from the evaluator budget so it can summarize early.
 OpenCode uses only the direct shell and file tools, a fixed session title,
 and no background compaction. The Codex CLI uses a custom provider model alias
 without provider-specific freeform patches or server-side compaction.
+
+MiniMax Code uses an attempt-local provider profile and the ELT relay token.
+The CLI applies the evaluator's context and step limits and verifies the
+provider and model recorded in its JSON result. `--model inkling-mini` selects
+the coordinator's free Inkling 2 Mini checkpoint.
+[MiniMax Code release](https://github.com/MiniMax-AI/minimax-code/tree/v0.8.5)

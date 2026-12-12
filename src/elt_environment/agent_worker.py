@@ -38,9 +38,10 @@ SWE_SHELL_RECOVERY_FAILED = "swe_shell_recovery_failed"
 SWE_TOOL_STATE_FAILED = "swe_tool_state_failed"
 SWE_RUNTIME_FAILURES = frozenset({SWE_SHELL_RECOVERY_FAILED, SWE_TOOL_STATE_FAILED})
 PRIVATE_SDK_DOCKER_FLAGS = ("--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only")
-SHORTLIST_AGENTS = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents")
+SHORTLIST_AGENTS = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents", "minimax-code")
 DUCKDB_AGENTS = ("swe", "openhands", "claude", "codex", "spider", *SHORTLIST_AGENTS)
 SHORTLIST_IMAGE = "elt-duckdb-shortlist:20261208"
+MINIMAX_CODE_IMAGE = "elt-minimax-code-duckdb:0.8.5"
 SHORTLIST_RESULT_PREFIX = "ELT_HARNESS_RESULT "
 OPENHANDS_RELEASE = "1.66.0"
 OPENHANDS_DUCKDB_IMAGE = f"elt-openhands-duckdb:{OPENHANDS_RELEASE}"
