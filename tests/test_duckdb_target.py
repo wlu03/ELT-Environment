@@ -18,8 +18,8 @@ from task_fixtures import write_bundle
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.agent_worker import configure_claude_duckdb, duckdb_sync_steps
 from elt_environment.duckdb_grader import (
-    DbtReplayError, invalid_s3_stream, missing_required_streams, run_dbt, settle_jobs,
-    stage_submission,
+    DbtReplayError, fresh_storage, invalid_s3_stream, missing_required_streams,
+    offline_warehouse, run_dbt, sandbox, settle_jobs, stage_submission,
 )
 from elt_environment.duckdb_target import stage_duckdb_input
 from elt_environment.elt_bench_grader import (
@@ -99,6 +99,57 @@ class AirbyteRetryTests(unittest.TestCase):
 
 
 class DuckDBTargetTests(unittest.TestCase):
+    def test_new_docker_paths_preserve_loaded_files_and_restore_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "elt-duckdb-test"
+            store.mkdir()
+            (store / "development").write_text("old")
+            areas = set()
+            for value in ("one", "two", "three"):
+                with fresh_storage(store):
+                    self.assertEqual(list(store.iterdir()), [])
+                    db = store / "warehouse.duckdb"
+                    wal = store / "warehouse.duckdb.wal"
+                    db.write_text(value)
+                    wal.write_text("transactions")
+                    inode = db.stat().st_ino
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        with offline_warehouse(store) as mounted:
+                            self.assertFalse(store.exists())
+                            self.assertNotIn(mounted, areas)
+                            areas.add(mounted)
+                            self.assertEqual((mounted / db.name).stat().st_ino, inode)
+                            self.assertEqual((mounted / wal.name).read_text(), "transactions")
+                            raise RuntimeError("interrupted")
+                    self.assertEqual(db.read_text(), value)
+                    self.assertFalse(mounted.exists())
+            self.assertEqual(list(Path(tmp).iterdir()), [store])
+
+    def test_offline_replay_rejects_unexpected_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "warehouse"
+            store.mkdir()
+            with self.assertRaisesRegex(DbtReplayError, "Unexpected writer"):
+                with offline_warehouse(store):
+                    store.mkdir()
+                    (store / "external").write_text("do not replace")
+            self.assertEqual((store / "external").read_text(), "do not replace")
+
+    def test_successful_auto_remove_skips_redundant_docker_call(self):
+        success = subprocess.CompletedProcess([], 0, "", "")
+        with patch("elt_environment.duckdb_grader.subprocess.run", return_value=success) as run:
+            sandbox(Path("/example"), "python", "-V")
+            run.assert_called_once()
+            self.assertIn("--rm", run.call_args.args[0])
+            run.reset_mock()
+            run.side_effect = [subprocess.TimeoutExpired("docker", 1), success]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                sandbox(Path("/example"), "python", "-V")
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0][:3], ["docker", "rm", "-f"])
+            start = run.call_args_list[0].args[0]
+            self.assertEqual(run.call_args.args[0][-1], start[start.index("--name") + 1])
+
     def test_openhands_duckdb_image_matches_the_versioned_worker(self):
         self.assertEqual(agent_image(AgentConfig(agent="openhands"), "duckdb"), "elt-openhands-duckdb:1.66.0")
         self.assertEqual(agent_image(AgentConfig(agent="openhands", image="custom"), "duckdb"), "custom")
@@ -196,12 +247,15 @@ class DuckDBTargetTests(unittest.TestCase):
                 patch("elt_environment.elt_bench_grader.replay_connections",
                       side_effect=[[21], [22]]) as replay,
                 patch("elt_environment.elt_bench_grader.warehouse_rows",
-                      side_effect=[{"stream": 150}, {"stream": 100}]),
+                      side_effect=[{"stream": 150}, {"stream": 100}]) as reads,
                 patch("elt_environment.elt_bench_grader.sys.stderr"),
             ):
                 actual = replay_rows(client, ["connection"], ["connection"], store,
                                      "main", {"stream": 100})
         self.assertEqual(actual, {"stream": 100})
+        mounts = {call.args[0] for call in reads.call_args_list}
+        self.assertNotIn(store, mounts)
+        self.assertEqual(len(mounts), 2)
         self.assertEqual(replay.call_count, 2)
         client.request.assert_called_once_with("POST", "../../v1/jobs/get", {"id": 21})
 

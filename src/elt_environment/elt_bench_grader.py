@@ -21,7 +21,8 @@ from elt_taskgen.runtime.airbyte import (
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import (
-    DbtReplayError, dbt_package_manifest, fresh_storage, local_dbt_package, registered_submission,
+    DbtReplayError, dbt_package_manifest, fresh_storage, local_dbt_package,
+    offline_warehouse, registered_submission,
     reward, run_dbt, sandbox, settle_jobs, stage_submission, warehouse_rows,
 )
 from elt_environment.duckdb_target import duckdb_config
@@ -254,8 +255,9 @@ def replay_rows(client: AirbyteClient, registered: list[str], connections: list[
                 raise
             print(f"Airbyte replay job {error.job_id} hit a system error, retrying replay", file=sys.stderr)
             continue
-        actual = (warehouse_rows(store, schema, sorted(counts), [])
-                  if (store / "warehouse.duckdb").is_file() else {})
+        with offline_warehouse(store) as database:
+            actual = (warehouse_rows(database, schema, sorted(counts), [])
+                      if (database / "warehouse.duckdb").is_file() else {})
         print(json.dumps({"stage": "el", "expected": counts, "actual": actual}), file=sys.stderr)
         if actual == counts or not any(failed_attempts(client, job) for job in jobs):
             return actual
@@ -303,9 +305,10 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
             install_packages = prepare_dbt_packages(submission, project, dbt_utils)
             timeout = runtime.get("dbt_timeout_s", 240)
             memory_gb = 5 if sum(counts.values()) >= 50_000_000 else 2
-            run_dbt(store, submission, project, "elt_bench",
-                    install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
-            tables = compare_marts(store, evaluation, gold, task_id, temp / "marts", timeout=timeout)
+            with offline_warehouse(store) as database:
+                run_dbt(database, submission, project, "elt_bench",
+                        install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
+                tables = compare_marts(database, evaluation, gold, task_id, temp / "marts", timeout=timeout)
             print(json.dumps({"stage": "t", "marts": tables}), file=sys.stderr)
         elif el:
             print(json.dumps({"stage": "t", "status": "missing_unique_project"}), file=sys.stderr)

@@ -1,0 +1,28 @@
+{
+  "source": "synthetic",
+  "real_dbt": true,
+  "model_requests": 0,
+  "controls": {
+    "computed": {
+      "populations": 4,
+      "matching_populations": 4,
+      "transformation": 1.0,
+      "load": 1.0,
+      "reward": 1.0
+    },
+    "constant": {
+      "populations": 4,
+      "matching_populations": 1,
+      "transformation": 0.0,
+      "load": 1.0,
+      "reward": 0.5
+    },
+    "prefilled_only": {
+      "populations": 4,
+      "matching_populations": 0,
+      "transformation": 0.0,
+      "load": 1.0,
+      "reward": 0.5
+    }
+  }
+}
