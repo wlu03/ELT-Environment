@@ -26,6 +26,7 @@ from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.rl.rollouts import do_group_rollout
 
 from elt_environment.admission import admit_tasks
+from elt_environment.agent_startup import startup_identity
 from elt_environment.env import (
     EltGroupBuilder,
     GroupRetryExhausted,
@@ -34,7 +35,8 @@ from elt_environment.env import (
 )
 from elt_environment.grading import GraderConfig
 from elt_environment.runner import AgentConfig
-from elt_environment.tasks import TaskRef, discover_tasks, split_by_family
+from elt_environment.tasks import TaskRef, split_by_family
+from elt_environment.trajectory import write_trajectory
 from elt_environment.train import (
     DEFAULT_MODEL,
     DEFAULT_RELEASES,
@@ -82,6 +84,7 @@ class ProbeConfig:
     seed: int = 0
     grader_concurrency: int = 8
     out_dir: str | None = None
+    compress_trajectories: bool = False
 
 
 def choose_tasks(train: Sequence[TaskRef], count: int, task_ids: str | None) -> list[TaskRef]:
@@ -119,15 +122,18 @@ async def probe(config: ProbeConfig) -> dict:
 
     if min(config.samples, config.max_group_attempts) < 1:
         raise ValueError("samples and max_group_attempts must be at least 1")
-    check_run(config)
-    renderer_name = config.renderer_name or default_renderer_name(config.model_name)
-    renderer = cached_renderer(config.model_name, renderer_name)
-    admitted, _ = admit_tasks(
-        discover_tasks(Path(config.releases_root)),
-        agent=agent_config(config),
-    )
+    # Admission rechecks each input against the roster we actually preflighted.
+    tasks = check_run(config)
+    admitted, _ = admit_tasks(tasks, agent=agent_config(config))
     train, _ = split_by_family([a.task for a in admitted], config.eval_families, config.seed)
     chosen = choose_tasks(train, config.tasks, config.task_ids)
+    startup = (
+        startup_identity(config.agent, config.agent_feedback)
+        if any(task.destination == "duckdb" for task in chosen)
+        else None
+    )
+    renderer_name = config.renderer_name or default_renderer_name(config.model_name)
+    renderer = cached_renderer(config.model_name, renderer_name)
     out_dir = Path(
         config.out_dir or STATE_ROOT / "probes" / datetime.now().strftime("%Y%m%d-%H%M%S")
     )
@@ -144,6 +150,25 @@ async def probe(config: ProbeConfig) -> dict:
         sampling, max_tokens=config.max_tokens, temperature=config.temperature
     )
     strategy = RetryWholeGroup(max_attempts=config.max_group_attempts)
+
+    def turns(trajectory, input_lengths):
+        for transition, length in zip(trajectory.transitions, input_lengths, strict=True):
+            truncated = bool(transition.metrics.get("output_truncated"))
+            if truncated:
+                message, termination = None, "length"
+            else:
+                parsed, termination = renderer.parse_response(transition.ac.tokens)
+                message = renderer.to_openai_message(parsed)
+            yield {
+                "message": message,
+                "input_tokens": length,
+                "output_tokens": len(transition.ac.tokens),
+                "tokens": transition.ac.tokens,
+                "logprobs": transition.ac.logprobs,
+                "parse_termination": str(termination),
+                "output_truncated": truncated,
+                "reward": transition.reward,
+            }
 
     async def one(task) -> dict:
         builder = EltGroupBuilder(
@@ -165,27 +190,18 @@ async def probe(config: ProbeConfig) -> dict:
         rewards, metrics = [], []
         for index, trajectory in enumerate(group.trajectories_G):
             last = trajectory.transitions[-1]
-            turns = []
-            for transition in trajectory.transitions:
-                truncated = bool(transition.metrics.get("output_truncated"))
-                if truncated:
-                    message, termination = None, "length"
-                else:
-                    parsed, termination = renderer.parse_response(transition.ac.tokens)
-                    message = renderer.to_openai_message(parsed)
-                turns.append(
-                    {
-                        "message": message,
-                        "tokens": transition.ac.tokens,
-                        "logprobs": transition.ac.logprobs,
-                        "parse_termination": str(termination),
-                        "output_truncated": truncated,
-                        "reward": transition.reward,
-                    }
-                )
-            (task_dir / f"trajectory_{index}.json").write_text(json.dumps(turns, indent=2))
+            # Count the actual model inputs, including repeated prefixes, tool
+            # declarations and retry turns. No re-tokenization or prompt logging.
+            lengths = [step.ob.length for step in trajectory.transitions]
+            suffix = ".json.gz" if config.compress_trajectories else ".json"
+            write_trajectory(task_dir / f"trajectory_{index}{suffix}", turns(trajectory, lengths))
             rewards.append(last.reward)
-            metrics.append(dict(last.metrics))
+            metrics.append({
+                **last.metrics,
+                "input_tokens": sum(lengths),
+                "output_tokens": sum(len(step.ac.tokens) for step in trajectory.transitions),
+                "max_input_tokens": max(lengths),
+            })
         return {"task_id": task.task_id, "rewards": rewards, "metrics": metrics}
 
     results = await asyncio.gather(*(one(task) for task in chosen))
@@ -206,6 +222,12 @@ async def probe(config: ProbeConfig) -> dict:
         "agent": config.agent,
         "tasks": len(chosen),
         "rollouts": rollouts,
+        "token_usage": {
+            "input_tokens": sum(m["input_tokens"] for m in all_metrics),
+            "output_tokens": sum(m["output_tokens"] for m in all_metrics),
+            "max_input_tokens": max((m["max_input_tokens"] for m in all_metrics), default=0),
+        },
+        "trajectory_format": "json.gz" if config.compress_trajectories else "json",
         "mean_reward": sum(sum(r["rewards"]) for r in scored) / max(1, rollouts),
         "el_pass_rate": sum(m.get("el_pass", 0.0) for m in all_metrics) / max(1, rollouts),
         "mean_transform_reward": sum(m.get("r_t", 0.0) for m in all_metrics) / max(1, rollouts),
@@ -231,6 +253,13 @@ async def probe(config: ProbeConfig) -> dict:
         "metrics_by_task": {r["task_id"]: r["metrics"] for r in scored},
         "replies": str(out_dir),
     }
+    if startup is not None:
+        if startup != startup_identity(config.agent, config.agent_feedback):
+            raise RuntimeError(
+                "DuckDB instructions or grading code changed during this probe. "
+                "No new score was published. Use a fresh output directory."
+            )
+        summary["agent_startup"] = startup
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_path = out_dir / "summary.json"
     pending_summary = summary_path.with_suffix(".tmp")
@@ -241,7 +270,8 @@ async def probe(config: ProbeConfig) -> dict:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    config = chz.entrypoint(ProbeConfig)
     load_env_file(PROJECT_ROOT / ".env")
     if not os.environ.get("TINKER_API_KEY"):
         raise SystemExit("TINKER_API_KEY is not set; put it in .env or the environment")
-    print(json.dumps(asyncio.run(probe(chz.entrypoint(ProbeConfig))), indent=2))
+    print(json.dumps(asyncio.run(probe(config)), indent=2))
