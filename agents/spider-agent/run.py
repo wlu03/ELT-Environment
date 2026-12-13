@@ -1,109 +1,114 @@
+"""Run the legacy Spider client on published Snowflake ELT tasks."""
+
 import argparse
-import datetime
 import json
-import logging
-import os
-import random
+from pathlib import Path
+import re
 import sys
-import glob
+import tempfile
+from uuid import uuid4
 
-from tqdm import tqdm
+AGENTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(AGENTS))
 
-from spider_agent.envs.spider_agent import Spider_Agent_Env
-from spider_agent.agent.agents import PromptAgent
-from create_snowflake_db import create_database
-#  Logger Configs {{{ #
-logger = logging.getLogger("spider_agent")
-logger.setLevel(logging.DEBUG)
+from common import preflight_solver_roster, prepare_destination  # noqa: E402
+from common.attempts import archive_attempt, copy_solver_input  # noqa: E402
 
-datetime_str: str = datetime.datetime.now().strftime("%Y%m%d@%H%M%S")
-
-file_handler = logging.FileHandler(os.path.join("logs", "normal-{:}.log".format(datetime_str)), encoding="utf-8")
-debug_handler = logging.FileHandler(os.path.join("logs", "debug-{:}.log".format(datetime_str)), encoding="utf-8")
-stdout_handler = logging.StreamHandler(sys.stdout)
-sdebug_handler = logging.FileHandler(os.path.join("logs", "sdebug-{:}.log".format(datetime_str)), encoding="utf-8")
-
-file_handler.setLevel(logging.INFO)
-debug_handler.setLevel(logging.DEBUG)
-stdout_handler.setLevel(logging.INFO)
-sdebug_handler.setLevel(logging.DEBUG)
-
-formatter = logging.Formatter(
-    fmt="\x1b[1;33m[%(asctime)s \x1b[31m%(levelname)s \x1b[32m%(module)s/%(lineno)d-%(processName)s\x1b[1;33m] \x1b[0m%(message)s")
-file_handler.setFormatter(formatter)
-debug_handler.setFormatter(formatter)
-stdout_handler.setFormatter(formatter)
-sdebug_handler.setFormatter(formatter)
-
-stdout_handler.addFilter(logging.Filter("spider_agent"))
-sdebug_handler.addFilter(logging.Filter("spider_agent"))
-
-logger.addHandler(file_handler)
-logger.addHandler(debug_handler)
-logger.addHandler(stdout_handler)
-logger.addHandler(sdebug_handler)
-#  }}} Logger Configs # 
+IMAGE = "elt_agent-image"
+NETWORK = "elt-docker_elt_network"
+ROOT = AGENTS.parent
+if not (ROOT / "elt-bench").is_dir() and (ROOT.parent / "ELT-Bench").is_dir():
+    ROOT = ROOT.parent / "ELT-Bench"
 
 
-
-def config() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Run end-to-end evaluation on the benchmark"
-    )
-    
+def config(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max_steps", type=int, default=100)
-    
     parser.add_argument("--max_memory_length", type=int, default=25)
-    parser.add_argument("--suffix", '-s', type=str, default="gpt-4-try1")
-    
-    parser.add_argument("--model", type=str, default="gpt-4o")
+    parser.add_argument("--suffix", "-s", default="gpt-4-try1")
+    parser.add_argument("--model", default="gpt-4o")
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--top_p", type=float, default=0.9)
     parser.add_argument("--max_tokens", type=int, default=2500)
-    parser.add_argument("--stop_token", type=str, default=None)
-    
-    # example config
-    parser.add_argument("--test_path","-t", type=str, default="../../inputs/")
-    parser.add_argument("--example_index", "-i", type=str, default="all", help="index range of the examples to run, e.g., '0-10', '2,3', 'all'")
-    parser.add_argument("--example_name", "-n", type=str, default="", help="name of the example to run")
-    parser.add_argument("--overwriting", action="store_true", default=False)
-    parser.add_argument("--retry_failed", action="store_true", default=False)
-
-    # output related
-    parser.add_argument("--output_dir", type=str, default="output")
-    parser.add_argument("--plan", action="store_true")
-    parser.add_argument("--bq_only", action="store_true")
-    parser.add_argument("--local_only", action="store_true")
-    parser.add_argument("--dbt_only", action="store_true")
-    parser.add_argument("--sf_only", action="store_true")
-    parser.add_argument("--ch_only", action="store_true")
-    parser.add_argument("--pg_only", action="store_true")
-    
-    args = parser.parse_args()
-
-    return args
-
+    parser.add_argument("--test_path", "-t", type=Path, default=ROOT / "inputs")
+    parser.add_argument("--elt_bench", type=Path, default=ROOT / "elt-bench/snowflake")
+    selected = parser.add_mutually_exclusive_group()
+    selected.add_argument(
+        "--example_index",
+        "-i",
+        default="all",
+        help="Zero-based indices or inclusive ranges, e.g. 0-10 or 2,3",
+    )
+    selected.add_argument("--example_name", "-n")
+    parser.add_argument("--output_dir", type=Path, default=Path("output"))
+    parser.add_argument("--credential", type=Path, help="Host credential for namespace setup")
+    parser.add_argument("--overwriting", action="store_true")
+    parser.add_argument("--retry_failed", action="store_true")
+    parser.add_argument("--sf_only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate selected inputs without resetting Snowflake or starting a model",
+    )
+    return parser.parse_args(argv)
 
 
-def test(
-    args: argparse.Namespace,
-    test_all_meta: dict = None
-) -> None:
-    scores = []
-    
-    # log args
-    logger.info("Args: %s", args)
+def selected_tasks(args):
+    roster = sorted(p.name for p in args.elt_bench.iterdir() if p.is_dir())
+    if not roster:
+        raise ValueError("No Snowflake tasks found")
+    if args.example_name is not None:
+        if args.example_name not in roster:
+            raise ValueError("Unknown Snowflake task")
+        return [args.example_name]
+    if args.example_index == "all":
+        return roster
+    indices = set()
+    for item in args.example_index.split(","):
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", item.strip())
+        if not match:
+            raise ValueError("Use zero-based task indices or inclusive ranges")
+        first = int(match[1])
+        last = int(match[2] or match[1])
+        if not first <= last < len(roster):
+            raise ValueError("Invalid task index range")
+        indices.update(range(first, last + 1))
+    return [roster[i] for i in sorted(indices)]
 
-    if args.suffix == "":
-        logger.warning("No suffix is provided, the experiment id will be the model name.")
-        experiment_id = args.model.split("/")[-1]
-    else:
-        experiment_id = args.model.split("/")[-1] + "-" + args.suffix
-        
-    if args.plan:
-        experiment_id = f"{experiment_id}-plan"
 
-    
+def needs_run(output, args):
+    if output.is_symlink():
+        raise ValueError("Task output must not be a symbolic link")
+    if args.overwriting or not output.exists():
+        return True
+    result = output / "spider/result.json"
+    if not result.is_file():
+        return True
+    if not args.retry_failed:
+        return False
+    previous = json.loads(result.read_bytes())
+    # Only the separate warehouse evaluator judges correctness.
+    return not previous.get("finished") or previous.get("result") == "FAIL"
+
+
+def check_runtime(args):
+    """Check the local requirements before touching a warehouse."""
+    import docker
+    from spider_agent.agent.models import model_endpoint
+
+    model_endpoint(args.model)
+    client = docker.from_env()
+    try:
+        client.images.get(IMAGE)
+        client.networks.get(NETWORK)
+    finally:
+        client.close()
+
+
+def run_one(args, task, output):
+    from spider_agent.agent.agents import PromptAgent
+    from spider_agent.envs.spider_agent import Spider_Agent_Env
+
     agent = PromptAgent(
         model=args.model,
         max_tokens=args.max_tokens,
@@ -111,81 +116,78 @@ def test(
         temperature=args.temperature,
         max_memory_length=args.max_memory_length,
         max_steps=args.max_steps,
-        use_plan=args.plan
     )
-    databases = [f.name for f in os.scandir('../../elt-bench/snowflake') if f.is_dir()]
-    databases.sort()
-
-    for db in databases:
-        create_database(db)
-        task_config = {}
-        task_config["instance_id"] = db
-        task_config["instruction"] = 'You are required to build an ELT pipeline by extracting data from multiple sources, such as custom APIs, Postgres, MongoDB, flat files and cloud service S3. The extracted data will be loaded into a target system, Snowflake, followed by writing transformation queries to construct final tables for downstream use.'
-        instance_id = experiment_id +"/"+ db
-        output_dir = os.path.join(args.output_dir, instance_id)
-        result_json_path =os.path.join(output_dir, "elt/result.json")
-
-        if not args.overwriting and os.path.exists(result_json_path):
-            logger.info("Skipping %s", instance_id)
-            continue
-        elif os.path.exists(result_json_path):
-            logger.info("Overwriting %s", instance_id)
-        else:
-            logger.info("Running %s", instance_id)
-        if args.retry_failed and os.path.exists(result_json_path):
-            with open(result_json_path, "r") as f:
-                result = json.load(f)
-                if result["finished"] and (not "FAIL" in result["result"]) and (not "error" in result["result"].lower()):
-                    logger.info("Skipping %s", instance_id)
-                    continue
-            logger.info("Retrying %s", instance_id)
-            
-        if os.path.exists(output_dir):
-            os.system(f"rm -rf {output_dir}")
-            logger.info("Removed existing %s", output_dir)
-
-        os.makedirs(output_dir, exist_ok=True)
-
-
-
-        env_config = \
-        {
-            "init_args": {
-                "name": experiment_id,
-                "work_dir": "/workspace",
-                "network": "elt-docker_elt_network"
-            }
-        }
-        env_config["image_name"] = "elt_agent-image"
-        task_config['config'] = [{"type": "copy_all_subfiles", "parameters": {"dirs": [os.path.join(args.test_path, db)]}}]
-
-
-        env_config["init_args"]["name"] = experiment_id +"-"+ db
-
+    source = args.test_path / task
+    prepare_destination("snowflake", source, args.credential)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".spider-", dir=output.parent) as tmp:
+        workspace = Path(tmp) / "workspace"
+        public = Path(tmp) / "public"
+        copy_solver_input(source, public)
         env = Spider_Agent_Env(
-            env_config=env_config,
-            task_config=task_config,
-            cache_dir="./cache",
-            mnt_dir=output_dir
+            env_config={
+                "init_args": {
+                    "name": "elt-spider-" + uuid4().hex[:16],
+                    "work_dir": "/workspace",
+                    "network": NETWORK,
+                },
+                "image_name": IMAGE,
+            },
+            task_config={
+                "instance_id": task,
+                "instruction": "",
+                "config": [{"type": "copy_all_subfiles", "parameters": {"dirs": [str(public)]}}],
+            },
+            cache_dir=str(Path(tmp) / "cache"),
+            mnt_dir=str(workspace),
         )
-        agent.set_env_and_task(env)
-            
-        logger.info('Task input:' + task_config['instruction'])
-        done, result_output = agent.run()
-        trajectory = agent.get_trajectory()
+        try:
+            agent.set_env_and_task(env)
+            done, result = agent.run()
+            trajectory = agent.get_trajectory()
+            summary = {
+                "finished": done,
+                "steps": len(trajectory["trajectory"]),
+                "result": result,
+                "result_files": env.post_process(),
+                **trajectory,
+            }
+        finally:
+            env.close()
+        # The solver never receives a prior attempt, including when retrying.
+        workspace.chmod(0o700)
+        (workspace / "spider").mkdir()
+        (workspace / "spider/result.json").write_text(json.dumps(summary, indent=2) + "\n")
+        old = archive_attempt(output)
+        try:
+            workspace.rename(output)
+        except BaseException:
+            if old:
+                old.rename(output)
+            raise
 
-        os.makedirs(os.path.join(output_dir, "spider"), exist_ok=True)
-        result_files = env.post_process()
-        spider_result = {"finished": done, "steps": len(trajectory["trajectory"]),
-                           "result": result_output,"result_files": result_files, **trajectory}
-        with open(os.path.join(output_dir, "spider/result.json"), "w") as f:
-            json.dump(spider_result, f, indent=2)
-        
 
-        logger.info("Finished %s", instance_id)
-        
+def main(argv=None):
+    args = config(argv)
+    experiment = args.model.split("/")[-1] + (f"-{args.suffix}" if args.suffix else "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", experiment):
+        raise ValueError("Use a simple model label and suffix")
+    root = args.output_dir / experiment
+    tasks = [t for t in selected_tasks(args) if needs_run(root / t, args)]
+    preflight_solver_roster("snowflake", args.test_path, args.elt_bench, tasks)
+    if min(args.max_tokens, args.max_steps, args.max_memory_length) <= 0:
+        raise ValueError("Use positive step, token and memory limits")
+    if tasks and not args.dry_run:
+        check_runtime(args)
+    for task in tasks:
+        if args.dry_run:
+            print("Validated", task)
+        else:
+            print("Starting", task, flush=True)
+            run_one(args, task, root / task)
+    if not tasks:
+        print("Selected attempts already have results.")
 
 
-if __name__ == '__main__':
-    args = config()
-    test(args)
+if __name__ == "__main__":
+    main()
