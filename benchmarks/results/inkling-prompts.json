@@ -1,0 +1,64 @@
+{
+  "benchmark": "prompt_rendering",
+  "histories": 20,
+  "prompts": 1352,
+  "tokens": 57681869,
+  "sha256": "4856cd08019e13f800460ee5338c8cc38afc310529208e1e8a5ec8b7defe88c3",
+  "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "metrics": {
+    "wall_s": {
+      "before": 4.4572495967149734,
+      "after": 0.5578711307607591,
+      "factor": 7.989747722985235,
+      "reduction_pct": 87.48396026168437
+    },
+    "cpu_s": {
+      "before": 4.43425399999999,
+      "after": 0.5553869999999792,
+      "factor": 7.984079569741741,
+      "reduction_pct": 87.47507472508384
+    },
+    "peak_rss_bytes": {
+      "before": 788742144,
+      "after": 705265664,
+      "factor": 1.1183617525437903,
+      "reduction_pct": 10.583494318771935
+    }
+  },
+  "runs": {
+    "original": [
+      {
+        "wall_s": 4.718318630475551,
+        "cpu_s": 4.671280000000019,
+        "peak_rss_bytes": 720945152
+      },
+      {
+        "wall_s": 4.4572495967149734,
+        "cpu_s": 4.43425399999999,
+        "peak_rss_bytes": 797999104
+      },
+      {
+        "wall_s": 4.429226382286288,
+        "cpu_s": 4.392332000000005,
+        "peak_rss_bytes": 788742144
+      }
+    ],
+    "cached": [
+      {
+        "wall_s": 0.5578711307607591,
+        "cpu_s": 0.5553869999999792,
+        "peak_rss_bytes": 704675840
+      },
+      {
+        "wall_s": 0.6682130070403218,
+        "cpu_s": 0.6521920000000052,
+        "peak_rss_bytes": 719880192
+      },
+      {
+        "wall_s": 0.5079127594362944,
+        "cpu_s": 0.5055390000000046,
+        "peak_rss_bytes": 705265664
+      }
+    ]
+  }
+}

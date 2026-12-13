@@ -1,0 +1,130 @@
+{
+  "qwen": {
+    "benchmark": "prompt_rendering",
+    "histories": 20,
+    "prompts": 1352,
+    "tokens": 51157930,
+    "sha256": "94805f8fa55e47c4c5447fc005754851f227bb1afadadcc4cf5508886dfa66b1",
+    "model": "Qwen/Qwen3.8-27B",
+    "metrics": {
+      "wall_s": {
+        "before": 47.30683050339576,
+        "after": 3.351573455496691,
+        "factor": 14.114812380379428,
+        "reduction_pct": 92.91524412049522
+      },
+      "cpu_s": {
+        "before": 46.33118800000003,
+        "after": 3.2443140000000263,
+        "factor": 14.280734848722922,
+        "reduction_pct": 92.9975592251163
+      },
+      "peak_rss_bytes": {
+        "before": 791117824,
+        "after": 694550528,
+        "factor": 1.1390356671070012,
+        "reduction_pct": 12.206436648303853
+      }
+    },
+    "runs": {
+      "original": [
+        {
+          "wall_s": 57.83593098865822,
+          "cpu_s": 53.668625000000105,
+          "peak_rss_bytes": 791117824
+        },
+        {
+          "wall_s": 47.30683050339576,
+          "cpu_s": 46.33118800000003,
+          "peak_rss_bytes": 664305664
+        },
+        {
+          "wall_s": 44.34166762290988,
+          "cpu_s": 43.98076500000009,
+          "peak_rss_bytes": 797949952
+        }
+      ],
+      "cached": [
+        {
+          "wall_s": 4.055564208421856,
+          "cpu_s": 3.709040999999954,
+          "peak_rss_bytes": 667598848
+        },
+        {
+          "wall_s": 3.351573455496691,
+          "cpu_s": 3.2443140000000263,
+          "peak_rss_bytes": 694550528
+        },
+        {
+          "wall_s": 2.4040841318201274,
+          "cpu_s": 2.397486000000003,
+          "peak_rss_bytes": 783761408
+        }
+      ]
+    }
+  },
+  "mini": {
+    "benchmark": "prompt_rendering",
+    "histories": 20,
+    "prompts": 1352,
+    "tokens": 57681869,
+    "sha256": "4856cd08019e13f800460ee5338c8cc38afc310529208e1e8a5ec8b7defe88c3",
+    "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    "metrics": {
+      "wall_s": {
+        "before": 4.647881774813868,
+        "after": 0.5767604513093829,
+        "factor": 8.058600003280521,
+        "reduction_pct": 87.5908966868573
+      },
+      "cpu_s": {
+        "before": 4.588408000000003,
+        "after": 0.5728589999999949,
+        "factor": 8.009663809070021,
+        "reduction_pct": 87.51508148359966
+      },
+      "peak_rss_bytes": {
+        "before": 770588672,
+        "after": 637026304,
+        "factor": 1.2096653892646794,
+        "reduction_pct": 17.33251121552952
+      }
+    },
+    "runs": {
+      "original": [
+        {
+          "wall_s": 4.509018122218549,
+          "cpu_s": 4.472501999999997,
+          "peak_rss_bytes": 776339456
+        },
+        {
+          "wall_s": 4.703718383098021,
+          "cpu_s": 4.655340999999976,
+          "peak_rss_bytes": 770588672
+        },
+        {
+          "wall_s": 4.647881774813868,
+          "cpu_s": 4.588408000000003,
+          "peak_rss_bytes": 753090560
+        }
+      ],
+      "cached": [
+        {
+          "wall_s": 0.5723774615908042,
+          "cpu_s": 0.5682749999999985,
+          "peak_rss_bytes": 637026304
+        },
+        {
+          "wall_s": 0.6047165665077046,
+          "cpu_s": 0.6000490000000038,
+          "peak_rss_bytes": 649035776
+        },
+        {
+          "wall_s": 0.5767604513093829,
+          "cpu_s": 0.5728589999999949,
+          "peak_rss_bytes": 629309440
+        }
+      ]
+    }
+  }
+}
