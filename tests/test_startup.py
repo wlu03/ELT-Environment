@@ -16,6 +16,26 @@ from elt_environment.train import CLIConfig, agent_config, check_run
 
 
 class StartupTests(unittest.TestCase):
+    def test_duckdb_entry_points_start_without_cloud_clients(self):
+        root = Path(__file__).resolve().parents[1]
+        for script in (
+            "runtime/duckdb_evaluation.py",
+            "runtime/elt_bench_evaluation.py",
+            "benchmarks/agent_inputs.py",
+            "benchmarks/verify.py",
+        ):
+            with self.subTest(script=script):
+                result = subprocess.run(
+                    [sys.executable, "-B", script, "--help"],
+                    cwd=root,
+                    timeout=60,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("usage:", result.stdout)
+
     def test_import_only_loads_the_required_runtime(self):
         program = """
 import sys

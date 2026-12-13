@@ -7,6 +7,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -14,17 +15,15 @@ from compare import check_limits, compare_reference, load
 
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
-TASKGEN = HERE.parents[1] / "ELT-taskgen/.venv/bin/python"
-ENVIRONMENT = HERE.parent / ".venv/bin/python"
 
 
 def reference(name):
     return json.loads((RESULTS / f"{name}.json").read_text())
 
 
-def run(python, program, *arguments, stdout=None):
+def run(program, *arguments, stdout=None):
     return subprocess.run(
-        [python, HERE / program, *arguments],
+        [sys.executable, HERE / program, *arguments],
         cwd=HERE.parent,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         check=True,
@@ -51,7 +50,7 @@ def verify_services(max_time_ratio, max_memory_ratio):
     for service, name in (("s3", "localstack"), ("mongodb", "mongo-service")):
         saved = reference(name)
         memory = saved.get("memory_replay", saved)
-        result = run(TASKGEN, "seed_services.py", service, "--runs", "1", stdout=subprocess.PIPE)
+        result = run("seed_services.py", service, "--runs", "1", stdout=subprocess.PIPE)
         actual = json.loads(result.stdout)
         for field in ("tasks", "inputs", "bytes", "documents", "sha256"):
             if actual.get(field) != saved.get(field):
@@ -68,7 +67,7 @@ def verify_services(max_time_ratio, max_memory_ratio):
         print(f"{service}   {actual['inputs']} inputs   {peak:.0f} MB container peak", flush=True)
 
     saved = reference("health")
-    result = run(TASKGEN, "service_health.py", "--runs", "1", stdout=subprocess.PIPE)
+    result = run("service_health.py", "--runs", "1", stdout=subprocess.PIPE)
     actual = json.loads(result.stdout)
     if (actual["services"], actual["seconds"]) != (saved["services"], saved["seconds"]):
         raise ValueError("source health workload changed")
@@ -84,7 +83,6 @@ def verify_postgres(args):
     saved = reference(name)
     options = ["--docker"] if args.services else ["--runs", "3"]
     result = run(
-        TASKGEN,
         "postgres_bulk.py",
         "--reference",
         RESULTS / f"{name}.json",
@@ -124,7 +122,6 @@ def verify_binary(args):
     saved = reference(name)
     options = ["--docker"] if args.services else []
     result = run(
-        TASKGEN,
         "mongo_binary.py",
         "--reference",
         RESULTS / f"{name}.json",
@@ -155,7 +152,6 @@ def verify_binary(args):
 def verify_mongo_cache(max_time_ratio):
     saved = reference("mongo-cache")
     result = run(
-        TASKGEN,
         "mongo_cache.py",
         "--runs",
         "1",
@@ -183,7 +179,7 @@ def verify_generated(args):
     ):
         options = ["--docker"] if args.generated_docker else []
         expected = reference(live if args.generated_docker else offline)
-        plan = json.loads(run(TASKGEN, program, *options, stdout=subprocess.PIPE).stdout)
+        plan = json.loads(run(program, *options, stdout=subprocess.PIPE).stdout)
         if args.generated_docker:
             after = plan.pop("after_s")
             target = expected.pop("after_s")
@@ -195,7 +191,6 @@ def verify_generated(args):
         print(f"{program}   {plan['tasks']} tasks   {plan['populations']} populations", flush=True)
     saved = reference("startup-roster")
     result = run(
-        ENVIRONMENT,
         "startup.py",
         "roster",
         "--runs",
@@ -211,7 +206,6 @@ def verify_generated(args):
             f"task discovery {field}", actual["after"][field], saved["after"][field], limit
         )
     inputs = run(
-        TASKGEN,
         "agent_inputs.py",
         "--reference",
         RESULTS / "agent-inputs.json",
@@ -263,22 +257,19 @@ def main():
         help="Limit RSS and container memory relative to saved runs",
     )
     args = parser.parse_args()
-    for python in (TASKGEN, ENVIRONMENT):
-        if not python.is_file():
-            parser.error(f"missing project interpreter {python}")
     limits = []
     if args.max_time_ratio:
         limits += [f"{field}={args.max_time_ratio}" for field in ("wall_s", "cpu_s")]
     if args.max_memory_ratio:
         limits.append(f"peak_rss_bytes={args.max_memory_ratio}")
-    run(TASKGEN, "../runtime/elt_bench_evaluation.py", "--check")
+    run("../runtime/elt_bench_evaluation.py", "--check")
 
     with tempfile.TemporaryDirectory(prefix="elt-regression-") as private:
         out = Path(private) / "results.jsonl"
 
-        def verify(name, python, program, *parameters):
+        def verify(name, program, *parameters):
             with out.open("w") as stream:
-                run(python, program, *parameters, stdout=stream)
+                run(program, *parameters, stdout=stream)
             saved = reference(name)
             report = compare_reference(saved, load(out), saved["cases"])
             metrics = report["metrics"]
@@ -298,14 +289,14 @@ def main():
             check_limits(report, bounds)
 
         def rest(name, *parameters):
-            verify(name, TASKGEN, "fixtures.py", *parameters)
+            verify(name, "fixtures.py", *parameters)
 
         large = [
             arg for stream in reference("rest-large")["streams"] for arg in ("--stream", stream)
         ]
         rest("rest-large", *large)
         if args.full:
-            run(TASKGEN, "generated_csv.py", "--cases", "100")
+            run("generated_csv.py", "--cases", "100")
             # Keep the isolated large-stream smoke test above in both modes.
             all_streams = ["--all"] if limits else ["--all", "--in-process"]
             rest("rest", *all_streams)
@@ -314,7 +305,6 @@ def main():
             rest("rest-warm", *all_streams, "--rest-cache", cache)
         verify(
             "mongo",
-            TASKGEN,
             "fixtures.py",
             "--mongo",
             "--stream",
@@ -324,7 +314,6 @@ def main():
         )
         verify(
             "marts",
-            ENVIRONMENT,
             "marts.py",
             "--scenario",
             "shuffled",
@@ -334,9 +323,9 @@ def main():
             "mutated",
         )
         if args.duckdb_export:
-            verify("roundtrip", ENVIRONMENT, "marts.py", "--duckdb-export", args.duckdb_export)
+            verify("roundtrip", "marts.py", "--duckdb-export", args.duckdb_export)
 
-    files = json.loads(run(ENVIRONMENT, "files.py", "--runs", "3", stdout=subprocess.PIPE).stdout)
+    files = json.loads(run("files.py", "--runs", "3", stdout=subprocess.PIPE).stdout)
     expected = reference("files")["after"]
     for field in (
         "files",
@@ -360,7 +349,6 @@ def main():
     if args.agents:
         for report, flags in (("agent-session", []), ("agent-feedback", ["--agent-feedback"])):
             run(
-                ENVIRONMENT,
                 "agent_session.py",
                 *flags,
                 "--reference",
@@ -368,11 +356,10 @@ def main():
                 stdout=subprocess.PIPE,
             )
             print(f"{report}   all clients verified", flush=True)
-        rotation = run(ENVIRONMENT, "warehouse_mounts.py", stdout=subprocess.PIPE)
+        rotation = run("warehouse_mounts.py", stdout=subprocess.PIPE)
         reads = json.loads(rotation.stdout)["after"]["correct"]
         print(f"Warehouse rotation   {reads} current values verified", flush=True)
         run(
-            ENVIRONMENT,
             "reward_isolation.py",
             "--reference",
             RESULTS / "reward-isolation.json",

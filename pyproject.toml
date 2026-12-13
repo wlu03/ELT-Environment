@@ -11,6 +11,9 @@ requires-python = ">=3.12,<3.13"
 license = { text = "Proprietary" }
 dependencies = [
   "elt-taskgen",
+  "numpy>=2,<3",
+  "packaging>=24",
+  "pandas>=3,<4",
   "pydantic-core>=2.23,<3",
   "pyyaml>=6,<7",
   "tinker==0.27.1",

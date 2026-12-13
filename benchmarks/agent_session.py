@@ -20,7 +20,6 @@ from uuid import uuid4
 from aiohttp import web
 
 ROOT = Path(__file__).resolve().parents[1]
-TASKGEN = ROOT.parent / "ELT-taskgen"
 sys.path.insert(0, str(ROOT / "runtime"))
 
 import shortlist_smoke as smoke  # noqa: E402
@@ -36,8 +35,8 @@ from elt_environment.runner import AgentConfig, AgentSession, preflight  # noqa:
 from elt_taskgen.export.eltbench import write_airbyte_task_entrypoints  # noqa: E402
 
 
-# Run this small launcher in the usual taskgen interpreter. This keeps the
-# provider and worker dependencies out of the coordinator's Python environment.
+# Import the gateway separately so taskgen and the SDK workers can each
+# resolve their own top-level common module.
 RELAY = """
 import sys
 from duckdb_evaluation import connect_egress, start_desktop_relay, IMAGE
@@ -297,7 +296,7 @@ async def run(agent, args):
             smoke.docker_network("create", "--internal", network)
             control = subprocess.check_output(
                 [
-                    TASKGEN / ".venv/bin/python",
+                    sys.executable,
                     "-c",
                     RELAY,
                     relay,
