@@ -37,10 +37,9 @@ RUN pip install \
 # OpenHands agent stack — runs the agent and its tools (file_editor / terminal /
 # grep / glob) inside this container, sandboxed to /workspace by the bind-mount.
 RUN pip install --no-cache-dir \
-        openhands-sdk==1.19.1 \
-        openhands-tools==1.19.1 \
-        openhands-agent-server==1.19.1 \
-        lmnr==0.7.47
+        openhands-sdk==1.66.0 \
+        openhands-tools==1.66.0 \
+        openhands-agent-server==1.66.0
 
 RUN apt-get update && apt-get install -y \
     gnupg \

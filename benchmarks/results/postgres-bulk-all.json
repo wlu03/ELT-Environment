@@ -1,0 +1,35 @@
+{
+  "runs": 1,
+  "benchmark": "postgres_bulk",
+  "docker": true,
+  "input_sha256": "64c4f5796b21b43fc1934ed7aadc4058f0b8d64ab01cff424739a568049f4a2d",
+  "script_sha256": "5644679cffd6f582e3ed19c245a9281c4ddc0ea6ddaaa18e592e3f18f68e1d38",
+  "output_sha256": "edd71bb7bd16d47fdd1791dcb42f667f6c5e808a2ba0b61cf75fdd15bfb0150a",
+  "tasks": 94,
+  "tables": 215,
+  "compressed": 32,
+  "deferred": 18,
+  "changed_tasks": 25,
+  "changed_task_tables": 47,
+  "rows": 335681157,
+  "original": {
+    "stage_s": 13.612335585290566,
+    "stage_cpu_s": 12.461701000000016,
+    "staged_bytes": 13163958089,
+    "largest_task_bytes": 2449006076,
+    "wall_s": 299.06274929409847,
+    "docker_client_cpu_s": 0.5548379999999954,
+    "container_cpu_s": 257.209258,
+    "container_peak_bytes": 1468141568
+  },
+  "bulk": {
+    "stage_s": 1.4778124556178227,
+    "stage_cpu_s": 0.8899060000000052,
+    "staged_bytes": 3111557885,
+    "largest_task_bytes": 520471826,
+    "wall_s": 201.81470879272092,
+    "docker_client_cpu_s": 0.5431150000000033,
+    "container_cpu_s": 254.75578899999996,
+    "container_peak_bytes": 1468264448
+  }
+}

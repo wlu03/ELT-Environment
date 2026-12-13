@@ -1,0 +1,26 @@
+{
+  "runs": 3,
+  "benchmark": "postgres_bulk",
+  "docker": false,
+  "input_sha256": "c3c4ed2f2a7d36feb73722bd03bdbe1ad8180da339234b431953bb79d44da35a",
+  "script_sha256": "54efc6a2312eb19b40c028f37fb5215eeaecbc18a8502a921cfbd3f746d466df",
+  "output_sha256": null,
+  "tasks": 2,
+  "tables": 3,
+  "compressed": 3,
+  "deferred": 3,
+  "changed_tasks": 2,
+  "changed_task_tables": 3,
+  "original": {
+    "stage_s": 1.7161749169463292,
+    "stage_cpu_s": 1.6473870000000002,
+    "staged_bytes": 1318637703,
+    "largest_task_bytes": 732336096
+  },
+  "bulk": {
+    "stage_s": 0.10964883409906179,
+    "stage_cpu_s": 0.08079400000000003,
+    "staged_bytes": 423880953,
+    "largest_task_bytes": 214463901
+  }
+}

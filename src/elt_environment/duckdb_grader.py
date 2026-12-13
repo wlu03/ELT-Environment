@@ -29,8 +29,11 @@ from elt_taskgen.runtime.source_environment import SourceEnvironment, _compose_d
 from elt_taskgen.verification.upstream_eval import compare_mart
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
+from elt_environment.artifact import MAX_PROJECT_BYTES, MAX_PROJECT_FILES, PROJECT_SUFFIXES
 from elt_environment.duckdb_target import duckdb_config, duckdb_destination_path, duckdb_profile
+from elt_environment.source_services import GeneratedSources, configure_generated
 from elt_environment.tasks import read_task
+from elt_environment.terraform_evidence import replayable_connections
 
 HIDDEN = ("primary", "resampled", "counterfactual", "stress")
 AIRBYTE_SYNC_TIMEOUT_S = 900
@@ -96,6 +99,7 @@ def sandbox(
     timeout: float = 240, memory_gb: int = 2,
 ) -> subprocess.CompletedProcess:
     name = "elt-duckdb-grade-" + uuid4().hex
+    result = None
     mount = [] if project is None else ["-v", f"{project}:/submission:ro"]
     if output is not None:
         mount.extend(["-v", f"{output}:/results"])
@@ -115,7 +119,10 @@ def sandbox(
             result.check_returncode()
         return result
     finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=15, check=False)
+        # Successful runs already use --rm. Retain the explicit cleanup for
+        # timeouts, interrupted CLI calls and failed containers.
+        if result is None or result.returncode:
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=15, check=False)
 
 
 def warehouse_rows(storage: Path, schema: str, counts: list[str], marts: list[str]) -> dict:
@@ -159,8 +166,6 @@ def local_dbt_package(root: Path, project: Path, location: object) -> Path | Non
 
 
 def vendored_dbt_copies(project: Path, projects: set[Path], declaration: dict):
-
-
     reference = declaration.get("local") or declaration.get("package")
     if not isinstance(reference, str):
         return
@@ -177,7 +182,7 @@ def vendored_dbt_copies(project: Path, projects: set[Path], declaration: dict):
 
 
 def stage_submission(files: dict[str, str], root: Path) -> Path | None:
-    if not isinstance(files, dict) or len(files) > 512:
+    if not isinstance(files, dict) or len(files) > MAX_PROJECT_FILES:
         raise ValueError("invalid submission")
     size = 0
     for name, content in files.items():
@@ -185,16 +190,16 @@ def stage_submission(files: dict[str, str], root: Path) -> Path | None:
         if (
             relative.is_absolute() or len(relative.parts) < 2 or relative.parts[0] != "elt"
             or ".." in relative.parts or "\\" in name or relative.as_posix() != name
-            or relative.suffix not in {".tf", ".sql", ".yml", ".yaml"}
+            or relative.suffix not in PROJECT_SUFFIXES
             or relative.name == "profiles.yml" or not isinstance(content, str)
         ):
             raise ValueError("invalid submission path")
         size += len(content.encode("utf-8"))
-        if size > 4 * 1024 * 1024:
+        if size > MAX_PROJECT_BYTES:
             raise ValueError("invalid submission size")
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
     projects = {path.parent.resolve() for path in (root / "elt").rglob("dbt_project.yml")}
     dependencies = set()
     for project in projects:
@@ -417,7 +422,6 @@ def invalid_s3_stream(
             ):
                 return True
     except (AirbyteError, KeyError, TypeError, AttributeError, ValueError, OSError, yaml.YAMLError):
-
         pass
     return False
 
@@ -430,12 +434,9 @@ def registered_submission(request: dict, runtime: dict, client: AirbyteClient, s
         or not storage.is_dir() or not storage.name.startswith("elt-duckdb-")
     ):
         raise ValueError("attempt storage is outside the private replay runtime")
-    connection_ids = {str(UUID(value)) for value in submitted["connection_ids"]}
     workspace = str(UUID(runtime["workspace_id"]))
     registered = {entry["connectionId"]: entry for entry in client.list_connections(workspace)}
-    connections = sorted(connection_ids & registered.keys())
-    if not any(name.endswith(".tf") for name in request["files"]):
-        connections = []
+    connections = replayable_connections(request["files"], submitted, registered)
     expected_path = duckdb_destination_path(storage, runtime.get("airbyte_directory", "/local"))
     for id_ in {registered[key]["destinationId"] for key in connections}:
         destination = client.request("GET", f"destinations/{UUID(id_)}")
@@ -450,8 +451,28 @@ def registered_submission(request: dict, runtime: dict, client: AirbyteClient, s
 
 
 @contextmanager
-def fresh_storage(storage: Path):
+def offline_warehouse(storage: Path):
+    """Bind a never-reused path once the Airbyte writers have stopped.
 
+    A bind at a recently replaced directory can return the preceding DuckDB
+    file on Docker Desktop. Move the complete directory (including any WAL)
+    on the same filesystem, without copying the database. Restore it after
+    the last reader exits so the next sync can use its assigned destination.
+    """
+    if storage.is_symlink() or not storage.is_dir():
+        raise DbtReplayError("Expected a private replay directory")
+    with tempfile.TemporaryDirectory(dir=storage.parent, prefix="offline-") as root:
+        isolated = storage.rename(Path(root) / "warehouse")
+        try:
+            yield isolated
+        finally:
+            if storage.exists() or storage.is_symlink():
+                raise DbtReplayError("Unexpected writer during offline grading")
+            isolated.rename(storage)
+
+
+@contextmanager
+def fresh_storage(storage: Path):
     with tempfile.TemporaryDirectory(dir=storage.parent, prefix="replay-") as scratch:
         storage.rename(Path(scratch) / "previous")
         storage.mkdir(mode=0o733)
@@ -518,14 +539,16 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
             env_dir.mkdir()
             project_name = _safe_project(task.task_id, population, str(temp))
             rendered = private / "populations" / population / "rendered"
-            hidden = SourceEnvironment(
+            hidden = GeneratedSources(
                 release, task.task_id, population, env_dir, rendered, source.manifest_path,
                 env_dir / "compose.yaml", project_name, project_name + "-source-network",
             )
-            hidden.compose_path.write_text(yaml.safe_dump(_compose_document(
+            compose = _compose_document(
                 rendered_root=rendered, manifest_path=source.manifest_path,
                 server_script=Path(source_server.__file__), network=hidden.network,
-            )))
+            )
+            configure_generated(compose, json.loads(source.manifest_path.read_bytes()), rendered)
+            hidden.compose_path.write_text(yaml.safe_dump(compose))
             try:
                 try:
                     hidden.start()
@@ -547,31 +570,31 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
                         result = reward(False, 0.0)
                         result["metrics"]["s3_stream_configuration_error"] = 1.0
                         return result
-
                     print(f"Airbyte replay failed on {population}, job {error.job_id}", file=sys.stderr)
                     return {"label_valid": False, "reason_code": "airbyte_replay_incomplete"}
-                el = (storage / "warehouse.duckdb").is_file() and (
-                    warehouse_rows(storage, schema, sorted(counts[population]), []) == counts[population]
-                )
-                loaded.append(el)
-                if el and project:
-                    run_dbt(storage, project_root, project, population)
-                    observed = warehouse_rows(storage, "elt_models", [], sorted(gold[population]))
-                    matches = {
-                        mart.name for mart in ir.marts
-                        if mart.name in observed and compare_mart(
-                            gold[population][mart.name],
-                            [dict(zip(observed[mart.name][0], row)) for row in observed[mart.name][1]],
-                            mart, actual_columns=observed[mart.name][0],
-                        )
-                    }
-                    passed.append(matches)
-                    log_dbt(population, "compared", readable_marts=sorted(observed),
-                            matching_marts=sorted(matches))
-                else:
-                    passed.append(set())
-                    if el:
-                        log_dbt(population, "missing_unique_project")
+                with offline_warehouse(storage) as database:
+                    el = (database / "warehouse.duckdb").is_file() and (
+                        warehouse_rows(database, schema, sorted(counts[population]), []) == counts[population]
+                    )
+                    loaded.append(el)
+                    if el and project:
+                        run_dbt(database, project_root, project, population)
+                        observed = warehouse_rows(database, "elt_models", [], sorted(gold[population]))
+                        matches = {
+                            mart.name for mart in ir.marts
+                            if mart.name in observed and compare_mart(
+                                gold[population][mart.name],
+                                [dict(zip(observed[mart.name][0], row)) for row in observed[mart.name][1]],
+                                mart, actual_columns=observed[mart.name][0],
+                            )
+                        }
+                        passed.append(matches)
+                        log_dbt(population, "compared", readable_marts=sorted(observed),
+                                matching_marts=sorted(matches))
+                    else:
+                        passed.append(set())
+                        if el:
+                            log_dbt(population, "missing_unique_project")
             finally:
                 hidden.stop()
     mart_count = len(ir.marts)

@@ -1,6 +1,7 @@
 """A capped response preserves the score for work completed in earlier turns."""
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,11 +14,23 @@ from elt_environment.agent_worker import (
 )
 from elt_environment.env import EltEnv
 from elt_environment.outcomes import ValidReward
-from elt_environment.protocol import Request
+from elt_environment.protocol import Request, call, completion
 from elt_environment.runner import AgentConfig, AgentFault, AgentSession
 
 
 class OutputTruncationTests(unittest.IsolatedAsyncioTestCase):
+    def test_openhands_terminal_default_returns_control_without_replacing_explicit_timeouts(self):
+        request = Request("chat", {}, [], [], set())
+        calls = [call("terminal", {"command": "poll"}),
+                 call("terminal", {"command": "wait", "timeout": 600}),
+                 call("grep", {"pattern": "status"})]
+        message = {"role": "assistant", "content": "", "tool_calls": calls}
+        for default, expected in ((60, [60, 600, None]), (None, [None, 600, None])):
+            with self.subTest(default=default):
+                response = completion(request, message, 10, 20, default_terminal_timeout_s=default)
+                tools = response["choices"][0]["message"]["tool_calls"]
+                self.assertEqual([json.loads(t["function"]["arguments"]).get("timeout") for t in tools], expected)
+
     def setUp(self):
         self.session = Mock()
         self.session.stop_worker = AsyncMock()

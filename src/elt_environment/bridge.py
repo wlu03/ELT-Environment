@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from aiohttp import web
 
+from elt_environment.prompt_cache import release_renderer, session_renderer
 from elt_environment.protocol import Request, parse_request, stream_events
 
 
@@ -26,7 +27,7 @@ class Pending:
 
 class Bridge:
     def __init__(self, renderer, *, bind_host: str = "127.0.0.1"):
-        self.renderer = renderer
+        self.renderer = session_renderer(renderer)
         self.bind_host = bind_host
         self.token = secrets.token_urlsafe(32)
         self.pending: asyncio.Queue[Pending] = asyncio.Queue()
@@ -101,6 +102,9 @@ class Bridge:
     async def close(self):
         for future in list(self.requests):
             future.cancel()
-        if self.runner is not None:
-            await self.runner.cleanup()
-            self.runner = None
+        try:
+            if self.runner is not None:
+                await self.runner.cleanup()
+                self.runner = None
+        finally:
+            release_renderer(self.renderer)

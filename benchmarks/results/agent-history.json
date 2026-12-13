@@ -1,0 +1,103 @@
+{
+  "by_action": {
+    "apply": {
+      "count": 1445,
+      "seconds": {
+        "median": 5.929,
+        "observed": 1445,
+        "p90": 18.984,
+        "total": 11369.266
+      },
+      "timeout": 29
+    },
+    "dbt": {
+      "count": 663,
+      "seconds": {
+        "median": 1.613,
+        "observed": 663,
+        "p90": 2.468,
+        "total": 1277.946
+      },
+      "timeout": 2
+    },
+    "init": {
+      "count": 801,
+      "seconds": {
+        "median": 0.412,
+        "observed": 801,
+        "p90": 0.542,
+        "total": 326.284
+      },
+      "timeout": 0
+    },
+    "jobs": {
+      "count": 3179,
+      "seconds": {
+        "median": 0.26,
+        "observed": 3179,
+        "p90": 0.327,
+        "total": 1084.746
+      },
+      "timeout": 1
+    },
+    "other": {
+      "count": 31089,
+      "seconds": {
+        "median": 0.186,
+        "observed": 31089,
+        "p90": 0.348,
+        "total": 14433.992
+      },
+      "timeout": 137
+    },
+    "plan": {
+      "count": 710,
+      "seconds": {
+        "median": 0.422,
+        "observed": 710,
+        "p90": 0.565,
+        "total": 377.225
+      },
+      "timeout": 2
+    },
+    "sleep": {
+      "count": 5017,
+      "seconds": {
+        "median": 28.179,
+        "observed": 5017,
+        "p90": 30.597,
+        "total": 127481.572
+      },
+      "timeout": 522
+    },
+    "status": {
+      "count": 1912,
+      "seconds": {
+        "median": 0.197,
+        "observed": 1912,
+        "p90": 25.181,
+        "total": 7650.703
+      },
+      "timeout": 178
+    },
+    "wait": {
+      "count": 1,
+      "seconds": {
+        "median": 30.601,
+        "observed": 1,
+        "p90": 30.601,
+        "total": 30.601
+      },
+      "timeout": 1
+    }
+  },
+  "cloud_references": 682,
+  "histories": 578,
+  "histories_with_timeout": 468,
+  "missing_destination": 682,
+  "tasks": 150,
+  "through_utc": "2026-12-10T00:00:00+00:00",
+  "timeouts": 872,
+  "turns": 44817,
+  "workspaces": 1097
+}

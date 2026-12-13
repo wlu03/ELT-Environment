@@ -1,0 +1,5 @@
+deepagents==0.7.46
+langchain-openai==1.8.8
+litellm==1.108.3
+mcp==2.3.0
+mini-swe-agent==2.4.6

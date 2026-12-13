@@ -1,0 +1,43 @@
+{
+  "benchmark": "mart",
+  "cases": 202,
+  "verified_sha256": "e1b0bc2b46fbde60948ed09bb6f6ab3a8b87765b6b2467b786721b35d9b308d9",
+  "tables": 202,
+  "rows": 5094182,
+  "matched": 191,
+  "metrics": {
+    "wall_s": {
+      "before": 57.36279683141038,
+      "after": 54.75911033072043,
+      "factor": 1.0475480058928066,
+      "reduction_pct": 4.538981089681171
+    },
+    "cpu_s": {
+      "before": 56.801418999999996,
+      "after": 53.239573999999976,
+      "factor": 1.0669022069936176,
+      "reduction_pct": 6.270697216208665
+    },
+    "read_s": {
+      "before": 8.693359113414772,
+      "after": 8.214319453691132,
+      "factor": 1.0583176320843453,
+      "reduction_pct": 5.510409192511445
+    },
+    "compare_s": {
+      "before": 48.59982182981912,
+      "after": 46.544697127188556,
+      "factor": 1.0441537882825773,
+      "reduction_pct": 4.22866715402157
+    },
+    "peak_rss_bytes": {
+      "before": 2109751296,
+      "after": 2302246912,
+      "factor": 0.9163879360651305,
+      "reduction_pct": -9.124090425490605
+    }
+  },
+  "runs": 3,
+  "evaluator_commit": "55dcefcca9e51173c7871aca84c54b09f0137091",
+  "evaluator_sha256": "4b0243916d43a7d706b5efc7a059a6cc636ab6c9abce20360a2d585e03862170"
+}

@@ -56,7 +56,9 @@ def read_task(release_dir: Path, task_id: str) -> TaskRef:
     family = values.get("family_id")
     if not isinstance(family, str) or not family.strip():
         raise ValueError(f"{metadata}: task has no family_id")
-    destination_config = yaml.safe_load(config.read_text(encoding="utf-8"))
+    destination_config = yaml.load(
+        config.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    )
     if not isinstance(destination_config, dict):
         raise TypeError(f"{config}: expected a destination configuration object")
     if "duckdb" in destination_config:

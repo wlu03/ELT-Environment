@@ -1,0 +1,17 @@
+{
+  "benchmark": "startup_prompt",
+  "runs": 5,
+  "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "cases": 19,
+  "sha256": "5174d9c606795d4b725ff1820cc1d25b5343ba4aada48ba4785bc3badc628276",
+  "after": {
+    "wall_s": 2.471333166002296,
+    "cpu_s": 2.248688,
+    "peak_rss_bytes": 397443072
+  },
+  "before": {
+    "wall_s": 3.050448000081815,
+    "cpu_s": 2.851825,
+    "peak_rss_bytes": 490504192
+  }
+}

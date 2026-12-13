@@ -11,6 +11,10 @@ requires-python = ">=3.12,<3.13"
 license = { text = "Proprietary" }
 dependencies = [
   "elt-taskgen",
+  "numpy>=2,<3",
+  "packaging>=24",
+  "pandas>=3,<4",
+  "pydantic-core>=2.23,<3",
   "pyyaml>=6,<7",
   "tinker==0.27.1",
   "tinker-cookbook==0.5.7",
@@ -27,7 +31,7 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-elt_environment = ["py.typed"]
+elt_environment = ["py.typed", "duckdb_start.md"]
 
 [tool.ruff]
 line-length = 100

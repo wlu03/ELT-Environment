@@ -1,0 +1,22 @@
+{
+  "benchmark": "mongodb_service",
+  "runs": 3,
+  "tasks": 1,
+  "inputs": 1,
+  "bytes": 177544968,
+  "documents": 800000,
+  "sha256": "95c3ef5b1178c2f2ba9b1d2ccfbbca60833f93bb067a3c6514ff32158dce7bb9",
+  "before": {
+    "wall_s": 17.08050629205536,
+    "docker_client_cpu_s": 0.30999999999999994,
+    "container_cpu_s": 33.680609999999994,
+    "container_peak_bytes": 871968768
+  },
+  "after": {
+    "wall_s": 17.516283874982037,
+    "docker_client_cpu_s": 0.03999999999999998,
+    "container_cpu_s": 34.6464,
+    "container_peak_bytes": 1048088576
+  },
+  "tcmalloc_release_rate": null
+}

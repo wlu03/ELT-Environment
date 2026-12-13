@@ -1,0 +1,38 @@
+{
+  "through_utc": "2026-12-12T23:47:26+00:00",
+  "scored": 255,
+  "other_attempts": 3,
+  "harnesses": 11,
+  "tasks": 24,
+  "tasks_with_every_harness": 23,
+  "elapsed_seconds": {
+    "observed": 255,
+    "total": 144398.512,
+    "median": 499.838,
+    "p90": 1097.234
+  },
+  "model_calls": {
+    "observed": 255,
+    "total": 13665,
+    "median": 50,
+    "p90": 100
+  },
+  "input_tokens": {
+    "observed": 0,
+    "total": null,
+    "median": null,
+    "p90": null
+  },
+  "output_tokens": {
+    "observed": 255,
+    "total": 9257705,
+    "median": 32635,
+    "p90": 72849
+  },
+  "gateway": {
+    "observed": 255,
+    "requests": 7007,
+    "get_jobs_200": 3980,
+    "post_jobs_200": 555
+  }
+}

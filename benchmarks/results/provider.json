@@ -1,0 +1,17 @@
+{
+  "benchmark": "terraform_init",
+  "before": {
+    "mode": "packed",
+    "wall_s": 0.35786266706418246,
+    "cpu_s": 0.22161199999999992,
+    "provider_bytes": 43783535,
+    "runs": 5
+  },
+  "after": {
+    "mode": "unpacked",
+    "wall_s": 0.06907020800281316,
+    "cpu_s": 0.06712799999999985,
+    "provider_bytes": 100,
+    "runs": 5
+  }
+}

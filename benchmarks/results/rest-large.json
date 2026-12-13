@@ -1,0 +1,88 @@
+{
+  "streams": [
+    "authors/PaperAuthor",
+    "card_games/foreign_data",
+    "language_corpus/langs_words"
+  ],
+  "benchmark": "rest",
+  "cases": 3,
+  "verified_sha256": "530fdabf115a836b489e7d87f411cb942879dee561faf89af4c8073890053cc4",
+  "rows": 5309756,
+  "requests": 534,
+  "decoded_bytes": 462224226,
+  "metrics": {
+    "stage_wall_s": {
+      "before": 16.53188345779199,
+      "after": 7.124669210170396,
+      "factor": 2.320372072038501,
+      "reduction_pct": 56.90346336906751
+    },
+    "stage_cpu_s": {
+      "before": 16.240831,
+      "after": 6.811972,
+      "factor": 2.3841599759952037,
+      "reduction_pct": 58.05650585244069
+    },
+    "stage_peak_rss_bytes": {
+      "before": 1169588224,
+      "after": 344899584,
+      "factor": 3.3910978100802813,
+      "reduction_pct": 70.51102457064411
+    },
+    "staged_bytes": {
+      "before": 501004869,
+      "after": 98291833,
+      "factor": 5.097115942481203,
+      "reduction_pct": 80.38106232456596
+    },
+    "replay_wall_s": {
+      "before": 577.7193270839052,
+      "after": 0.7250893750460818,
+      "factor": 796.7560234173742,
+      "reduction_pct": 99.8744910649422
+    },
+    "replay_cpu_s": {
+      "before": 569.416434,
+      "after": 0.13979000000000003,
+      "factor": 4073.3702983045987,
+      "reduction_pct": 99.97545030461836
+    },
+    "replay_peak_rss_bytes": {
+      "before": 1620279296,
+      "after": 32849920,
+      "factor": 49.323690773067334,
+      "reduction_pct": 97.972576698283
+    },
+    "wall_s": {
+      "before": 593.6394851248479,
+      "after": 7.744467044132762,
+      "factor": 76.65336836504346,
+      "reduction_pct": 98.69542588756474
+    },
+    "cpu_s": {
+      "before": 585.6572649999999,
+      "after": 6.9517619999999996,
+      "factor": 84.24587392376206,
+      "reduction_pct": 98.8129982473623
+    },
+    "peak_rss_bytes": {
+      "before": 1620279296,
+      "after": 344899584,
+      "factor": 4.697829081753836,
+      "reduction_pct": 78.71357210750904
+    },
+    "response_body_bytes": {
+      "before": 462224226,
+      "after": 98217121,
+      "factor": 4.706147169595818,
+      "reduction_pct": 78.75119574541729
+    },
+    "connections": {
+      "before": 534,
+      "after": 3,
+      "factor": 178.0,
+      "reduction_pct": 99.43820224719101
+    }
+  },
+  "runs": 3
+}
