@@ -79,7 +79,7 @@ class DuckDBGateway(GatewayBridge):
     """Limit DuckDB destinations to the storage opened by the current runner."""
 
     def __init__(self, scoped, shared, workspace, definitions, hosts, schema, *,
-                 local_root=LOCAL_ROOT, airbyte_directory="/local"):
+                 local_root=LOCAL_ROOT, airbyte_directory="/local", development_receipt=None):
         super().__init__(scoped, shared, workspace, definitions, "", "", hosts)
         self.schema = schema
         self.local_root = local_root
@@ -89,6 +89,9 @@ class DuckDBGateway(GatewayBridge):
         self.transport_failed = Event()
         self.connection_errors = {}
         self.diagnostics = Counter()
+        self.development_receipt = development_receipt
+        if development_receipt is not None:
+            write(development_receipt, {})
 
     def _send(self, method, path, headers, body, token):
         try:
@@ -198,7 +201,17 @@ class DuckDBGateway(GatewayBridge):
                         "sync or opening DuckDB.",
                         status=409,
                     )
-        return super().forward(method, path, headers, body)
+        result = super().forward(method, path, headers, body)
+        if self.development_receipt is not None and allowed and result.status in {200, 201, 202}:
+            with self.lock:
+                if next(reversed(self.job_connections), None) == last:
+                    self.transport_failed.set()
+                try:
+                    write(self.development_receipt, self.job_connections)
+                except OSError:
+                    self.transport_failed.set()
+                    raise
+        return result
 
     def _in_destination_scope(self, payload):
         definition = payload.get("definitionId")

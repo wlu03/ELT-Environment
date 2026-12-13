@@ -25,7 +25,8 @@ from elt_environment.duckdb_grader import (
 )
 from elt_environment.duckdb_target import stage_duckdb_input
 from elt_environment.elt_bench_grader import (
-    prepare_dbt_packages, replay_connections, replay_rows, wait_for_airbyte_slot,
+    development_sync_statuses, prepare_dbt_packages, replay, replay_connections, replay_rows,
+    wait_for_airbyte_slot,
 )
 from elt_environment.grading import GraderConfig, grade_artifact
 from elt_environment.outcomes import DiscardGroup
@@ -101,6 +102,46 @@ class AirbyteRetryTests(unittest.TestCase):
 
 
 class DuckDBTargetTests(unittest.TestCase):
+    def test_development_sync_evidence_is_scoped_to_gateway_jobs_and_connections(self):
+        client = Mock()
+        client.job_status.side_effect = ["succeeded", "failed"]
+        client.request.return_value = {"attempts": []}
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "development-syncs.json"
+            receipt.write_text(json.dumps({"10": "first", "8": "first", "11": "second", "12": "other"}))
+            statuses = development_sync_statuses(client, receipt, ["first", "second", "third"])
+        self.assertEqual(statuses, {"first": "succeeded", "second": "failed", "third": "not_started"})
+        self.assertEqual([call.args for call in client.job_status.call_args_list], [(10,), (11,)])
+
+    def test_benchmark_replay_cannot_award_el_for_an_unstarted_development_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            public = duckdb_task(root / "bundle")
+            evaluation, gold = root / "evaluation", root / "gold"
+            evaluation.mkdir()
+            gold.mkdir()
+            (evaluation / "table.json").write_text('{"t": {"stream": 1}}')
+            (gold / "mart.csv").write_text("key\n1\n")
+            runtime = {
+                "release_dir": str(root / "bundle"), "task_id": "t", "definition_id": CONNECTOR,
+                "evaluation": str(evaluation), "gold": str(gold),
+                "development_receipt": str(root / "development-syncs.json"),
+            }
+            Path(runtime["development_receipt"]).write_text("{}")
+            request = {"release_dir": runtime["release_dir"], "task_id": "t", "destination": "duckdb"}
+            with (
+                patch("elt_environment.elt_bench_grader.read_task",
+                      return_value=SimpleNamespace(public_dir=public, destination="duckdb")),
+                patch("elt_environment.elt_bench_grader.registered_submission",
+                      return_value=(root / "store", {"connection": {}}, ["connection"])),
+                patch("elt_environment.elt_bench_grader.replay_rows") as replay_rows,
+            ):
+                result = replay(request, runtime, Mock(), root)
+            self.assertTrue(result["label_valid"])
+            self.assertEqual(result["reward"], 0.0)
+            self.assertEqual(result["metrics"]["el_incomplete_development_sync"], 1.0)
+            replay_rows.assert_not_called()
+
     def test_openhands_duckdb_image_matches_the_versioned_worker(self):
         self.assertEqual(agent_image(AgentConfig(agent="openhands"), "duckdb"), "elt-openhands-duckdb:1.66.0")
         self.assertEqual(agent_image(AgentConfig(agent="openhands", image="custom"), "duckdb"), "custom")

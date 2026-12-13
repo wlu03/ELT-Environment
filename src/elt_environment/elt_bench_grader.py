@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,6 @@ import sys
 import tempfile
 import time
 
-import pandas as pd
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from sqlglot import exp, parse_one
 import yaml
@@ -26,7 +24,11 @@ from elt_environment.duckdb_grader import (
     reward, run_dbt, sandbox, settle_jobs, stage_submission, warehouse_rows,
 )
 from elt_environment.duckdb_target import duckdb_config
+from elt_environment.elt_bench_comparison import compare_csv
 from elt_environment.tasks import read_task
+
+
+ELT_BENCH_GRADER_VERSION = 2
 
 
 EXPORT_MARTS = """
@@ -79,22 +81,14 @@ def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output
         print(result.stderr, file=sys.stderr)
     result.check_returncode()
 
-    spec = importlib.util.spec_from_file_location("elt_bench_stage2", evaluation / "eva_stage2.py")
-    if spec is None or spec.loader is None:
-        raise ImportError("ELT-Bench Stage 2 evaluator is unavailable")
-    evaluator = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(evaluator)
-    sort_keys = evaluator.load_sort_keys(str(evaluation / "sort_key.json")).get(task, {})
+    sort_keys = json.loads((evaluation / "sort_key.json").read_text()).get(task, {})
     tables = {}
     for index, path in enumerate(outputs):
         observed = output / f"{index}.csv"
         if not observed.is_file():
             tables[path.stem] = {"match": False, "status": "unreadable"}
             continue
-        keys = sort_keys.get(path.stem, [])
-        expected = evaluator.sort_by_keys(pd.read_csv(path, dtype=str), keys)
-        actual = evaluator.sort_by_keys(pd.read_csv(observed, dtype=str), keys)
-        tables[path.stem] = evaluator.check_corretness(expected, actual)
+        tables[path.stem] = compare_csv(path, observed, sort_keys.get(path.stem, []))
     return tables
 
 
@@ -196,17 +190,21 @@ def failed_attempts(client: AirbyteClient, job_id: int) -> list[dict]:
     return [item["attempt"] for item in job["attempts"] if item["attempt"]["status"] == "failed"]
 
 
+def sync_system_error(client: AirbyteClient, job_id: int) -> bool:
+    return any(
+        failure.get("failureType") == "system_error"
+        for item in failed_attempts(client, job_id)
+        for failure in (item.get("failureSummary") or {}).get("failures", [])
+    )
+
+
 def replay_rows(client: AirbyteClient, registered: list[str], connections: list[str], store: Path,
                 schema: str, counts: dict, *, sync_timeout: float = 1500) -> dict:
     for attempt in range(2):
         try:
             jobs = replay_connections(client, registered, connections, store, sync_timeout=sync_timeout)
         except AirbyteSyncFailure as error:
-            if attempt or not any(
-                failure.get("failureType") == "system_error"
-                for item in failed_attempts(client, error.job_id)
-                for failure in (item.get("failureSummary") or {}).get("failures", [])
-            ):
+            if attempt or not sync_system_error(client, error.job_id):
                 raise
             print(f"Airbyte replay job {error.job_id} hit a system error, retrying replay", file=sys.stderr)
             continue
@@ -219,6 +217,23 @@ def replay_rows(client: AirbyteClient, registered: list[str], connections: list[
             raise AirbyteError("Replayed row counts differed after an Airbyte job retried")
         print("Replayed row counts differed after an Airbyte job retried, replaying from an empty file",
               file=sys.stderr)
+
+
+def development_sync_statuses(client: AirbyteClient, receipt: Path, connections: list[str]) -> dict:
+    """Read only the sync jobs started through the scoped development gateway."""
+    latest = {}
+    wanted = set(connections)
+    for job, connection in json.loads(receipt.read_text()).items():
+        if connection in wanted:
+            job_id = int(job)
+            latest[connection] = max(latest.get(connection, job_id), job_id)
+    statuses = dict.fromkeys(connections, "not_started")
+    for connection, job_id in latest.items():
+        status = client.job_status(job_id)
+        statuses[connection] = (
+            "system_error" if status == "failed" and sync_system_error(client, job_id) else status
+        )
+    return statuses
 
 
 def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> dict:
@@ -242,6 +257,14 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
     if not connections:
         print(json.dumps({"stage": "el", "status": "no_replayable_connections"}), file=sys.stderr)
         return reward(False, 0.0)
+    statuses = development_sync_statuses(client, Path(runtime["development_receipt"]), connections)
+    print(json.dumps({"stage": "development_syncs", "statuses": statuses}), file=sys.stderr)
+    if "system_error" in statuses.values():
+        return {"label_valid": False, "reason_code": "airbyte_development_system_error"}
+    if any(status != "succeeded" for status in statuses.values()):
+        result = reward(False, 0.0)
+        result["metrics"]["el_incomplete_development_sync"] = 1.0
+        return result
 
     submission = temp / "submission"
     project = stage_submission(request["files"], submission)

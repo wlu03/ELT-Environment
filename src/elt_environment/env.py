@@ -165,8 +165,6 @@ class EltEnv(Env):
             raise DiscardGroupSignal(str(error)) from error
 
     async def _handle_format_error(self) -> StepResult:
-        if self.agent.agent != "openhands":
-            return self._final(0.0, {"format_error": 1.0, "model_calls": float(self.turns)})
         if self.pending.reply.done():
             raise DiscardGroupSignal("provider_connection_lost")
         budget = self.turns >= self.agent.max_turns

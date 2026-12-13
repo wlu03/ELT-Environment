@@ -29,7 +29,9 @@ from elt_bench_sources import check_task, load_task, stage_sources
 from elt_environment.agent_worker import DUCKDB_AGENTS
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import settle_jobs
-from elt_environment.elt_bench_grader import DBT_UTILS_PATH, copy_dbt_utils, mart_queries
+from elt_environment.elt_bench_grader import (
+    DBT_UTILS_PATH, ELT_BENCH_GRADER_VERSION, copy_dbt_utils, mart_queries,
+)
 from elt_taskgen.destinations import SOURCE_CONNECTOR_CONTRACTS
 from elt_taskgen.export.eltbench import write_airbyte_task_entrypoints
 from elt_taskgen.runtime import source_server
@@ -264,10 +266,12 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             installed = stage_task(task, release, inputs, config)
             hosts = set(bench_runtime.hosts.values())
             hosts.update(entry["bucket"] for entry in manifest["tables"].values() if "bucket" in entry)
+            development_receipt = root / "development-syncs.json"
             gateway = DuckDBGateway(
                 scoped, shared, workspace, {"sources": sources, "destinations": {definition}},
                 hosts, "main", local_root=bench_runtime.storage,
                 airbyte_directory=bench_runtime.airbyte_directory,
+                development_receipt=development_receipt,
             )
             server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gateway))
             Thread(target=server.serve_forever, daemon=True).start()
@@ -286,6 +290,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                 "definition_id": definition, "airbyte_url": url,
                 "airbyte_credentials_file": str(credentials), "local_root": str(bench_runtime.storage),
                 "airbyte_directory": bench_runtime.airbyte_directory,
+                "development_receipt": str(development_receipt),
                 "evaluation": str(task.bench / "evaluation"),
                 "gold": str(task.gold),
                 "sync_timeout_s": sync_timeout,
@@ -300,7 +305,10 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                                agent_python=agent_python,
                                agent_timeout_s=max(7200, sync_timeout + 900),
                                grader_deadline_s=max(7200, 2 * sync_timeout + 1800))
-            return discard_gateway_failure(output, task.name, result, gateway)
+            result = discard_gateway_failure(output, task.name, result, gateway)
+            result["elt_bench_grader_version"] = ELT_BENCH_GRADER_VERSION
+            write(output / "summary.json", result)
+            return result
         finally:
             try:
                 if server:
@@ -339,12 +347,14 @@ def write_report(output, roster, failures, status, label, agent="swe"):
         path = output / label / task / "summary.json"
         if path.is_file():
             result = read(path)
-            if not result["groups_discarded"] and result.get("agent") == agent:
+            if (not result["groups_discarded"] and result.get("agent") == agent
+                    and result.get("elt_bench_grader_version") == ELT_BENCH_GRADER_VERSION):
                 scores[task] = result["mean_reward"]
     if len(scores) == len(roster):
         status = "complete"
     write(output / "suite_summary.json", {
         "benchmark": "ELT-Bench++", "backend": "duckdb", "model": MODELS[label][0], "agent": agent,
+        "elt_bench_grader_version": ELT_BENCH_GRADER_VERSION,
         "status": status, "task_count": len(roster), "scored": len(scores),
         "full_passes": sum(value == 1.0 for value in scores.values()),
         "mean_reward": sum(scores.values()) / len(scores) if scores else None,
@@ -437,6 +447,8 @@ def main():
                     if not saved["groups_discarded"]:
                         if saved.get("agent") != args.agent:
                             parser.error(f"{summary} was scored by another agent; use a separate --output")
+                        if saved.get("elt_bench_grader_version") != ELT_BENCH_GRADER_VERSION:
+                            parser.error(f"{summary} uses an older grader; use a separate --output")
                         print(f"{task.name}: reusing saved score", flush=True)
                         continue
                 print(f"Starting {model} on ELT-Bench task {task.name}", flush=True)

@@ -128,6 +128,13 @@ estimates of a paired fix effect.
 
 ## Report the effect
 
+- Use the same grading revision on both arms. The DuckDB grader requires a
+  successful development sync for each submitted connection before it replays
+  the load. Its mart comparison preserves duplicate rows and literal text
+  values, and compares identifiers exactly while retaining numeric measure
+  tolerance. Each harness gets one retry for a malformed reply within its
+  existing budget, followed by grading of the saved workspace if it cannot
+  continue.
 - Freeze the task roster, model checkpoint, renderer, sampling settings,
   token and turn limits, and retry rules before collecting scores. Alternate
   arms or randomize their order across matched tasks and repeat if inference is
