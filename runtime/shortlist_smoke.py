@@ -48,7 +48,7 @@ def inputs(directory: Path):
 
 
 def action(request, command: str, call_id: str = "fixture-call"):
-    for name in ("bash", "execute", "shell", "exec_command", "shell_command", "terminal"):
+    for name in ("bash", "Bash", "execute", "shell", "exec_command", "shell_command", "terminal"):
         tool = next((tool for tool in request.tools if tool["name"] == name), None)
         if tool is None:
             continue

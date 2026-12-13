@@ -16,7 +16,7 @@ import yaml
 from task_fixtures import write_bundle
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
-from elt_environment.agent_worker import configure_claude_duckdb, duckdb_sync_steps
+from elt_environment.agent_worker import configure_claude_duckdb, configure_swe_duckdb
 from elt_environment.duckdb_grader import (
     DbtReplayError, fresh_storage, invalid_s3_stream, missing_required_streams,
     offline_warehouse, run_dbt, sandbox, settle_jobs, stage_submission,
@@ -156,9 +156,18 @@ class DuckDBTargetTests(unittest.TestCase):
 
     def test_duckdb_replaces_the_swe_bulk_sync_steps(self):
         path = PROJECT_ROOT / "agents/SWE-agent/config/elt_fc.yaml"
-        original = yaml.safe_load(path.read_text())["agent"]["templates"]["instance_template"]
-        rewritten = duckdb_sync_steps(original)
-        self.assertIn("Trigger All Sync Jobs", original)
+        templates = yaml.safe_load(path.read_text())["agent"]["templates"]
+        original = templates["instance_template"]
+        configure_swe_duckdb(templates)
+        rewritten = templates["instance_template"]
+        self.assertIn("{{working_dir}}", rewritten)
+        self.assertIn("{{open_file}}", rewritten)
+        self.assertIn("submit tool", rewritten)
+        self.assertIn("trigger a sync for each applied connection_id", original)
+        self.assertIn("python check_job_status.py", original)
+        self.assertNotIn("check_job_status.py", rewritten)
+        self.assertNotIn("Snowflake", rewritten)
+        self.assertIn("/workspace/wait_for_job.py", rewritten)
         self.assertNotIn("Trigger All Sync Jobs", rewritten)
         self.assertNotIn("Airbyte API along with the retrieved connection IDs to trigger all jobs", rewritten)
         self.assertIn("before triggering the next sync", rewritten)
@@ -776,12 +785,17 @@ class DuckDBSessionTests(unittest.IsolatedAsyncioTestCase):
                     state.parent.mkdir(parents=True)
                     connection = "95977bc0-1d4d-4505-ad88-3ec3823c425d"
                     state.write_text(json.dumps({"resources": [{
-                        "type": "airbyte_connection", "instances": [{
-                            "attributes": {"connection_id": connection},
+                        "type": "airbyte_connection", "mode": "managed", "name": "pipeline",
+                        "instances": [{
+                            "attributes": {"connection_id": connection, "source_id": WORKSPACE,
+                                           "destination_id": CONNECTOR},
                         }],
                     }]}))
                     self.assertEqual(session.duckdb_replay_receipt(), {
                         "storage": str(shared), "connection_ids": [connection],
+                        "terraform_connections": {connection: {
+                            "name": "pipeline", "source_id": WORKSPACE, "destination_id": CONNECTOR,
+                        }},
                     })
                 finally:
                     await session.close()
