@@ -1,6 +1,6 @@
 """Measure staged ELT-Bench fixtures and HTTP replay using the actual source handler.
 
-Use the taskgen interpreter. No models, credentials, Docker or external requests.
+Run with the Environment interpreter. No models, credentials, Docker or external requests.
 Each stage and server runs in a new process unless --in-process is selected.
 """
 

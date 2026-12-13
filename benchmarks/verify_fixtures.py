@@ -1,7 +1,7 @@
 """Check all benchmark REST pages or Mongo imports against the original pandas rules.
 
 This is an offline parity check. It reads the actual archives and writes only
-temporary staging data. Run with the taskgen Python, optionally with --mongo.
+temporary staging data. Run with the Environment interpreter, optionally with --mongo.
 """
 
 from __future__ import annotations

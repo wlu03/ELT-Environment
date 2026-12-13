@@ -1,6 +1,6 @@
 """Exercise the actual pinned DuckDB destination on a local sample of ELT-Bench rows.
 
-Run with the taskgen interpreter and a resident Docker image. Only the read-only
+Run with the Environment interpreter and a resident Docker image. Only the read-only
 patch directory and sample are mounted. Databases live inside a temporary tmpfs.
 """
 

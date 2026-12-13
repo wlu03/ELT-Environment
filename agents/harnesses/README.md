@@ -40,7 +40,7 @@ runs. Both `runtime/elt_bench_evaluation.py` and `runtime/duckdb_evaluation.py`
 accept the agent IDs above. Select a fresh output directory for each harness.
 
 ```bash
-../ELT-taskgen/.venv/bin/python runtime/elt_bench_evaluation.py \
+.venv/bin/python runtime/elt_bench_evaluation.py \
   --agent deep-agents --model inkling-mini --task-id trains \
   --output .state/deep-agents-inkling-mini-pilot
 ```
