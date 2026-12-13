@@ -1,0 +1,47 @@
+{
+  "agent_feedback": true,
+  "shared_prompt_sha256": "bc3042caec319444fd5a79e5162039fad228fd08e5a5827521d551ced5d800b0",
+  "shared_guide_sha256": "3dd1ab9661dd4776167541577f76c3550757e0f058c5c04a12368d696ff7143d",
+  "agents": {
+    "swe": {
+      "first_action_s": 5.091147082974203,
+      "wall_s": 9.003965041949414,
+      "requests": 2
+    },
+    "openhands": {
+      "first_action_s": 9.377556415973231,
+      "wall_s": 15.31356041599065,
+      "requests": 3
+    },
+    "claude": {
+      "first_action_s": 1.8994548750342801,
+      "wall_s": 6.539853167021647,
+      "requests": 2
+    },
+    "pi": {
+      "first_action_s": 1.1039928329410031,
+      "wall_s": 4.447171333013102,
+      "requests": 2
+    },
+    "mini-swe": {
+      "first_action_s": 3.0848896249663085,
+      "wall_s": 7.665735166985542,
+      "requests": 2
+    },
+    "opencode": {
+      "first_action_s": 1.0369643749436364,
+      "wall_s": 4.852723832940683,
+      "requests": 2
+    },
+    "codex-cli": {
+      "first_action_s": 0.8068173339124769,
+      "wall_s": 8.82594374998007,
+      "requests": 2
+    },
+    "deep-agents": {
+      "first_action_s": 0.9563651670468971,
+      "wall_s": 3.7411930420203134,
+      "requests": 2
+    }
+  }
+}

@@ -1,10 +1,10 @@
-"""Run Inkling 2 Small on the upstream ELT-Bench tasks with the DuckDB verifier."""
+"""Run a selected model and agent on upstream ELT-Bench tasks with the DuckDB verifier."""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import fcntl
 from http.server import ThreadingHTTPServer
 import json
@@ -25,11 +25,17 @@ from duckdb_evaluation import (
     discard_gateway_failure, environment_variables, inkling_tokenizer_ready, priority_tasks, read, register_duckdb, run_probe,
     runtime_smoke, safe_agent_network, save_gateway_requests, start_desktop_relay, verify_airbyte_gateway, write,
 )
-from elt_bench_sources import check_task, load_task, stage_sources
+from elt_bench_imports import add_import_mounts, import_commands
+from elt_bench_sources import check_task, discard_imports, load_task, read_yaml, stage_sources
+from elt_environment.agent_startup import (
+    check_saved_score, check_saved_scores, startup_identity, suite_statistics,
+)
 from elt_environment.agent_worker import DUCKDB_AGENTS
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import settle_jobs
+from elt_environment.duckdb_guide import stage_published_references
 from elt_environment.elt_bench_grader import DBT_UTILS_PATH, copy_dbt_utils, mart_queries
+from elt_environment.source_services import configure_mongo, tune_healthchecks
 from elt_taskgen.destinations import SOURCE_CONNECTOR_CONTRACTS
 from elt_taskgen.export.eltbench import write_airbyte_task_entrypoints
 from elt_taskgen.runtime import source_server
@@ -43,6 +49,7 @@ BENCH = ENVIRONMENT.parent / "ELT-Bench"
 STATE = ENVIRONMENT / ".state/elt-bench-100"
 AIRBYTE = "airbyte-abctl-control-plane"
 DUCKDB_IMAGE_TAG = "0.6.0-state-alias-bounded-v4"
+FAST_DUCKDB_IMAGE_TAG = "0.6.0-state-alias-bounded-v5"
 
 
 @dataclass(frozen=True)
@@ -88,16 +95,13 @@ class BenchmarkSources(SourceEnvironment):
 
     def seed(self, runner=None):
         runner = runner or SubprocessRunner(timeout=900)
+        commands = import_commands(self.rendered_root, read(self.manifest_path))
         if (self.environment_dir / "seed" / "postgres.sh").is_file():
             runner.run(self._compose(
                 "exec", "--no-TTY", "elt-postgres", "bash", "-e", "/original/postgres.sh", "/original",
             ))
-        manifest = read(self.manifest_path)
-        manifest["tables"] = {name: entry for name, entry in manifest["tables"].items()
-                              if entry["backend"] in {"s3", "mongodb"}}
-        seed_manifest = self.environment_dir / "seed.json"
-        write(seed_manifest, manifest)
-        SourceEnvironment.seed(replace(self, manifest_path=seed_manifest), runner)
+        for command in commands:
+            runner.run(self._compose("exec", "--no-TTY", *command))
 
 
 def file_tls(root: Path, host: str) -> Path:
@@ -132,11 +136,13 @@ def prepare_sources(root: Path, release: Path, config: dict, manifest: dict, tas
                                 server_script=Path(source_server.__file__), network=network)
     services = compose["services"]
     safe_agent_network(compose, solver)
+    tune_healthchecks(services)
     if "postgres" in config:
         services["elt-postgres"]["volumes"] = [f"{root / 'seed'}:/original:ro"]
     else:
         services.pop("elt-postgres")
     if "mongodb" in config:
+        configure_mongo(services)
         mongo = services["elt-mongodb"]
         mongo["command"].extend([
             "--wiredTigerCacheSizeGB", "0.75", "--setParameter", "tcmallocReleaseRate=33554432",
@@ -148,6 +154,9 @@ def prepare_sources(root: Path, release: Path, config: dict, manifest: dict, tas
     if "aws_s3" not in config:
         services.pop("elt-localstack")
     if "flat_files" in config:
+        if "custom_api" not in config:
+            # The file service already creates the private solver network.
+            services.pop("elt-api")
         tls = file_tls(root, hosts["elt-files"])
         volumes = services["elt-files"]["volumes"]
         services["elt-files"]["volumes"] = [
@@ -155,6 +164,7 @@ def prepare_sources(root: Path, release: Path, config: dict, manifest: dict, tas
         ]
     else:
         services.pop("elt-files")
+    add_import_mounts(services, rendered)
     compose["services"] = {hosts[name]: value for name, value in services.items()}
     compose_path.write_text(yaml.safe_dump(compose, sort_keys=False))
     return BenchmarkSources(release, task, "benchmark", root, rendered, manifest_path,
@@ -214,13 +224,12 @@ def stage_task(task, release, inputs, config):
     write_airbyte_task_entrypoints(public)
     shutil.copyfile(task.original / "data_model.yaml", public / "data_model.yaml")
     shutil.copytree(task.bench / "elt-bench" / "schemas" / task.name, public / "schemas")
-    shutil.copytree(task.bench / "documentation", public / "documentation",
-                    ignore=shutil.ignore_patterns("destination_snowflake.md", "*_credential.json"))
+    stage_published_references(task.bench / "documentation", public / "documentation")
     if task.dbt_utils:
         copy_dbt_utils(task.dbt_utils, public / DBT_UTILS_PATH)
         (public / "documentation" / "dbt_utils.md").write_text(
             "dbt_utils 1.3.0 is available offline at /workspace/vendor/dbt_utils.\n"
-            "For a project in /workspace/elt, declare it in elt/packages.yml and run dbt deps there.\n"
+            "Declare it in packages.yml beside dbt_project.yml and run dbt deps --profiles-dir /workspace there.\n"
             "\n```yaml\npackages:\n  - local: /workspace/vendor/dbt_utils\n```\n"
         )
     public_config = yaml.safe_load(yaml.safe_dump(config))
@@ -236,7 +245,9 @@ def stage_task(task, release, inputs, config):
 
 
 def run_task(task, database, database_names, api_archive, client, credentials, url, output, smoke,
-             bench_runtime, row_count, label, agent="swe"):
+             bench_runtime, row_count, label, agent="swe", *, rest_cache=None,
+             binary_mongo=True, mongo_cache=None, bulk_postgres=True,
+             duckdb_image_tag=DUCKDB_IMAGE_TAG):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     sync_timeout = max(1500, 600 + row_count // 10_000)
     with tempfile.TemporaryDirectory(prefix="elt-bench100-") as temporary:
@@ -244,8 +255,11 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
         release, inputs = root / "bundle", root / "inputs"
         seed = root / "seed"
         seed.mkdir()
-        config, manifest = stage_sources(task, database, database_names, api_archive, seed,
-                                         bench_runtime.hosts)
+        config, manifest = stage_sources(
+            task, database, database_names, api_archive, seed, bench_runtime.hosts,
+            rest_cache=rest_cache, binary_mongo=binary_mongo, mongo_cache=mongo_cache,
+            bulk_postgres=bulk_postgres,
+        )
         source, network = prepare_sources(root, release, config, manifest, task.name, bench_runtime)
         shared = read(TASKGEN / "secrets/airbyte-gateway.json")
         scoped = BasicCredential("airbyte", secrets.token_urlsafe(32))
@@ -254,7 +268,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
         workspace = client.create_workspace(f"ELT-Bench {label} {task.name}")
         try:
             sources = register_sources(client, workspace, config, task.rest, large_load=row_count > 6_000_000)
-            definition = register_duckdb(client, workspace, image_tag=DUCKDB_IMAGE_TAG)
+            definition = register_duckdb(client, workspace, image_tag=duckdb_image_tag)
             config["duckdb"] = {"config": {"definition_id": definition, "schema": "main",
                                            "airbyte_directory": bench_runtime.airbyte_directory}}
             config["Airbyte"]["config"].update(
@@ -274,11 +288,12 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             verify_airbyte_gateway(server, scoped, workspace)
             source.start()
             source.seed(SubprocessRunner(timeout=max(900, 300 + row_count // 100_000)))
+            discard_imports(seed)
             port = start_desktop_relay(relay, "elt-solver", server.server_port, "disabled.invalid",
                                        {"ELT_EVAL_SWE_IMAGE": IMAGE})
             connect_egress(relay, network)
             if smoke:
-                runtime_smoke(network, port, installed)
+                runtime_smoke(network, port, installed, local_root=bench_runtime.storage, agent=agent)
                 return None
             runtime = root / "grader.json"
             runtime_config = {
@@ -334,19 +349,22 @@ def report(output, roster, failures, status, label, lane=None, agent="swe"):
 
 def write_report(output, roster, failures, status, label, agent="swe"):
     scores = {}
+    startup = startup_identity(agent)
     for task in roster:
         path = output / label / task / "summary.json"
         if path.is_file():
             result = read(path)
-            if not result["groups_discarded"] and result.get("agent") == agent:
+            if not result["groups_discarded"]:
+                check_saved_score(path, result, startup)
                 scores[task] = result["mean_reward"]
     if len(scores) == len(roster):
         status = "complete"
+    elif status == "complete":
+        status = "incomplete"
     write(output / "suite_summary.json", {
         "benchmark": "ELT-Bench++", "backend": "duckdb", "model": MODELS[label][0], "agent": agent,
-        "status": status, "task_count": len(roster), "scored": len(scores),
-        "full_passes": sum(value == 1.0 for value in scores.values()),
-        "mean_reward": sum(scores.values()) / len(scores) if scores else None,
+        "agent_startup": startup,
+        "status": status, **suite_statistics(roster, scores),
         "scores": scores, "unscored": {task: reason for task, reason in failures.items() if task not in scores},
     })
 
@@ -355,6 +373,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", type=Path, default=BENCH)
     parser.add_argument("--assets", type=Path, default=STATE / "assets")
+    parser.add_argument("--rest-cache", type=Path,
+                        help="Reuse compressed REST pages in this private local directory.")
+    mongo = parser.add_mutually_exclusive_group()
+    mongo.add_argument("--mongo-cache", type=Path,
+                       help="Reuse compressed MongoDB collections in this private local directory.")
+    mongo.add_argument("--mongo-json", action="store_true",
+                       help="Use the original JSON importer for all MongoDB collections.")
+    parser.add_argument("--postgres-original", action="store_true",
+                        help="Extract raw PostgreSQL CSVs and use the original import order.")
+    parser.add_argument("--fast-destination", action="store_true",
+                        help="Use the v5 DuckDB image after building and loading it into Airbyte.")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--model", choices=("inkling", "inkling-mini"), default="inkling")
     parser.add_argument("--agent", choices=DUCKDB_AGENTS, default="swe")
@@ -384,6 +413,11 @@ def main():
             name += f"-{args.lane}"
         bench_runtime = BenchmarkRuntime(name, name)
     bench, assets, output = (value.resolve() for value in (args.bench, args.assets, args.output))
+    if not (args.check or args.smoke):
+        try:
+            check_saved_scores(output, [label], args.agent)
+        except ValueError as exc:
+            parser.error(str(exc))
     counts = read(bench / "evaluation" / "table.json")
     roster = sorted(path.parent.name for path in (bench / "elt-bench" / "snowflake").glob("*/config.yaml"))
     if len(roster) != 100 or set(roster) != counts.keys():
@@ -396,7 +430,7 @@ def main():
         parser.error("Each selected task must belong to this ELT-Bench roster or lane.")
     priority = priority_tasks(output)
     tasks = sorted(set(selected), key=lambda name: (name not in priority, sum(counts[name].values()), name))
-    rest = yaml.safe_load((bench / "setup" / "elt_snowflake.yaml").read_text())
+    rest = read_yaml(bench / "setup" / "elt_snowflake.yaml")
     with ZipFile(assets / "data_db.zip") as database, ZipFile(assets / "data_api.zip") as api_archive:
         database_names = {name.casefold(): name for name in database.namelist()}
         tasks = [load_task(bench, assets, name, rest, bench_runtime.hosts) for name in tasks]
@@ -433,18 +467,25 @@ def main():
                 if summary.is_file():
                     saved = read(summary)
                     if not saved["groups_discarded"]:
-                        if saved.get("agent") != args.agent:
-                            parser.error(f"{summary} was scored by another agent; use a separate --output")
+                        check_saved_score(summary, saved, startup_identity(args.agent))
                         print(f"{task.name}: reusing saved score", flush=True)
                         continue
-                print(f"Starting {model} on ELT-Bench task {task.name}", flush=True)
+                operation = f"{args.agent} smoke test" if args.smoke else model
+                print(f"Starting {operation} on ELT-Bench task {task.name}", flush=True)
                 for attempt in range(2 if not args.smoke else 1):
                     try:
                         parallel = args.lane is not None or args.parallel_with_generated
                         with (nullcontext() if parallel else airbyte_lease("airbyte-attempt.lock")):
                             result = run_task(task, database, database_names, api_archive, client,
                                               credentials, url, dest, args.smoke, bench_runtime,
-                                              sum(counts[task.name].values()), label, args.agent)
+                                              sum(counts[task.name].values()), label, args.agent,
+                                              rest_cache=args.rest_cache,
+                                              binary_mongo=not args.mongo_json,
+                                              mongo_cache=args.mongo_cache,
+                                              bulk_postgres=not args.postgres_original,
+                                              duckdb_image_tag=(FAST_DUCKDB_IMAGE_TAG
+                                                                if args.fast_destination
+                                                                else DUCKDB_IMAGE_TAG))
                         if result is None or not result["groups_discarded"]:
                             failures.pop(task.name, None)
                             print(f"{task.name}: " + ("smoke passed" if result is None else

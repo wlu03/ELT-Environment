@@ -1,0 +1,29 @@
+{
+  "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "prompt": {
+    "swe": {
+      "old": 1558,
+      "new": 312,
+      "old_bytes": 6715,
+      "new_bytes": 1205
+    },
+    "claude": {
+      "old": 1569,
+      "new": 282,
+      "old_bytes": 6773,
+      "new_bytes": 1093
+    },
+    "openhands": {
+      "old": 1579,
+      "new": 282,
+      "old_bytes": 6818,
+      "new_bytes": 1093
+    },
+    "shortlist": {
+      "old": 801,
+      "new": 282,
+      "old_bytes": 3282,
+      "new_bytes": 1093
+    }
+  }
+}
