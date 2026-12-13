@@ -8,6 +8,7 @@ then overlaid on the destination config.  Agent runners should call
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from dataclasses import dataclass
@@ -267,6 +268,23 @@ def cloud_task_settings(record: dict, destination: str) -> dict:
     return result
 
 
+def _check_job_helper(path: Path) -> None:
+    """Check the flag named in the common prompt without running a task script."""
+    try:
+        script = ast.parse(path.read_bytes())
+    except (SyntaxError, ValueError):
+        raise ValueError("Invalid published check_job_status.py") from None
+    for node in ast.walk(script):
+        if not isinstance(node, ast.Call):
+            continue
+        option = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+        if option in {"add_argument", "option"} and any(
+            isinstance(arg, ast.Constant) and arg.value == "--timeout" for arg in node.args
+        ):
+            return
+    raise ValueError("The published check_job_status.py must support --timeout")
+
+
 def preflight_solver_roster(
     destination: str,
     inputs: Path,
@@ -276,18 +294,31 @@ def preflight_solver_roster(
     """Check the selected tasks against the checkout before touching any warehouse."""
     root = release.parent.parent
     shared = solver_references(root, destination)
+    checked_shared = False
     for task in tasks:
         directory = inputs / task
         source = release / task
         if directory.is_symlink() or source.is_symlink():
             raise ValueError(f"Unexpected task directory link for {task}")
+        self_contained = (source / "documentation").is_dir()
+        if not self_contained and not checked_shared:
+            if not shared["README.md"].is_file():
+                raise ValueError(
+                    "Cloud release lacks setup/agent_workspace.md. "
+                    "Supply a compatible release and matching installed inputs."
+                )
+            helper = root / "setup/check_job_status.py"
+            if not helper.is_file():
+                raise ValueError("Cloud release lacks setup/check_job_status.py")
+            _check_job_helper(helper)
+            checked_shared = True
         config = _read_yaml(directory / "config.yaml")
         installed = validate_solver_input(destination, directory, config)
         published = _read_yaml(source / "config.yaml")
         if cloud_task_settings(config, destination) != cloud_task_settings(published, destination):
             raise ValueError(f"Task assignments differ from the release for {task}")
         # A self-contained release carries its own references and schemas.
-        if (source / "documentation").is_dir():
+        if self_contained:
             expected = {
                 str(p.relative_to(source)): p
                 for p in source.rglob("*")
@@ -305,8 +336,14 @@ def preflight_solver_roster(
         if installed != set(expected):
             raise ValueError(f"Installed file set differs from the release for {task}")
         for name, original in expected.items():
-            if original.is_symlink() or original.read_bytes() != (directory / name).read_bytes():
+            if (
+                original.is_symlink()
+                or not original.is_file()
+                or original.read_bytes() != (directory / name).read_bytes()
+            ):
                 raise ValueError(f"Installed {name} differs from the release for {task}")
+        if self_contained:
+            _check_job_helper(expected["check_job_status.py"])
 
 
 def validate_solver_input(destination: str, directory: Path, document: dict) -> set[str]:

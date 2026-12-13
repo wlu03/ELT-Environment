@@ -12,7 +12,7 @@ AGENTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(AGENTS))
 
 from common import preflight_solver_roster, prepare_destination  # noqa: E402
-from common.attempts import archive_attempt, copy_solver_input  # noqa: E402
+from common.attempts import archive_attempt, copy_solver_input, select_tasks  # noqa: E402
 
 IMAGE = "elt_agent-image"
 NETWORK = "elt-docker_elt_network"
@@ -54,9 +54,7 @@ def config(argv=None):
 
 
 def selected_tasks(args):
-    roster = sorted(p.name for p in args.elt_bench.iterdir() if p.is_dir())
-    if not roster:
-        raise ValueError("No Snowflake tasks found")
+    roster = select_tasks(args.elt_bench, None, 0)
     if args.example_name is not None:
         if args.example_name not in roster:
             raise ValueError("Unknown Snowflake task")
@@ -173,7 +171,9 @@ def main(argv=None):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", experiment):
         raise ValueError("Use a simple model label and suffix")
     root = args.output_dir / experiment
-    tasks = [t for t in selected_tasks(args) if needs_run(root / t, args)]
+    tasks = selected_tasks(args)
+    if not args.dry_run:
+        tasks = [t for t in tasks if needs_run(root / t, args)]
     preflight_solver_roster("snowflake", args.test_path, args.elt_bench, tasks)
     if min(args.max_tokens, args.max_steps, args.max_memory_length) <= 0:
         raise ValueError("Use positive step, token and memory limits")
