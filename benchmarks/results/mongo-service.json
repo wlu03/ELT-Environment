@@ -1,0 +1,41 @@
+{
+  "benchmark": "mongodb_service",
+  "runs": 3,
+  "tasks": 1,
+  "inputs": 1,
+  "bytes": 177544968,
+  "documents": 800000,
+  "sha256": "95c3ef5b1178c2f2ba9b1d2ccfbbca60833f93bb067a3c6514ff32158dce7bb9",
+  "before": {
+    "wall_s": 15.754479499999434,
+    "docker_client_cpu_s": 0.28,
+    "container_cpu_s": 31.163429
+  },
+  "after": {
+    "wall_s": 16.42022349999752,
+    "docker_client_cpu_s": 0.03999999999999998,
+    "container_cpu_s": 32.287703
+  },
+  "memory_replay": {
+    "benchmark": "mongodb_service",
+    "runs": 3,
+    "tasks": 1,
+    "inputs": 1,
+    "bytes": 177544968,
+    "documents": 800000,
+    "sha256": "95c3ef5b1178c2f2ba9b1d2ccfbbca60833f93bb067a3c6514ff32158dce7bb9",
+    "tcmalloc_release_rate": 33554432,
+    "before": {
+      "wall_s": 17.13056816707831,
+      "docker_client_cpu_s": 0.29999999999999993,
+      "container_cpu_s": 33.67208,
+      "container_peak_bytes": 853139456
+    },
+    "after": {
+      "wall_s": 18.2393632089952,
+      "docker_client_cpu_s": 0.04999999999999999,
+      "container_cpu_s": 35.780817,
+      "container_peak_bytes": 1023737856
+    }
+  }
+}

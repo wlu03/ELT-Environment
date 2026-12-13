@@ -1,0 +1,88 @@
+{
+  "benchmark": "mongo",
+  "cases": 4,
+  "verified_sha256": "6add8ca9b783ce7bd9814a80f11612eff563b14e6d4f6954849c9c28c4a4425a",
+  "import_bytes": 5339426356,
+  "metrics": {
+    "stage_wall_s": {
+      "before": 45.15136762394104,
+      "after": 46.90512166614644,
+      "factor": 0.9626106066905021,
+      "reduction_pct": -3.884165938919404
+    },
+    "stage_cpu_s": {
+      "before": 44.444522,
+      "after": 46.408221000000005,
+      "factor": 0.9576863978474847,
+      "reduction_pct": -4.418315040040266
+    },
+    "stage_peak_rss_bytes": {
+      "before": 800227328,
+      "after": 206864384,
+      "factor": 3.8683668620307303,
+      "reduction_pct": 74.14929773555546
+    },
+    "staged_bytes": {
+      "before": 5339426356,
+      "after": 5339426356,
+      "factor": 1.0,
+      "reduction_pct": 0.0
+    },
+    "seed_wall_s": {
+      "before": 2.453337665181607,
+      "after": 2.4940976249054074,
+      "factor": 0.9836574321242352,
+      "reduction_pct": -1.6614084682380348
+    },
+    "seed_cpu_s": {
+      "before": 2.3031420000000002,
+      "after": 2.350606,
+      "factor": 0.9798077602116222,
+      "reduction_pct": -2.060836891516016
+    },
+    "seed_peak_rss_bytes": {
+      "before": 176324608,
+      "after": 175702016,
+      "factor": 1.003543453935099,
+      "reduction_pct": 0.3530942204051257
+    },
+    "wall_s": {
+      "before": 48.022511831950396,
+      "after": 49.36409395816736,
+      "factor": 0.9728227134614511,
+      "reduction_pct": -2.7936525496868647
+    },
+    "cpu_s": {
+      "before": 46.90086,
+      "after": 48.689930000000004,
+      "factor": 0.9632558518773799,
+      "reduction_pct": -3.8145782401431516
+    },
+    "peak_rss_bytes": {
+      "before": 800227328,
+      "after": 206864384,
+      "factor": 3.8683668620307303,
+      "reduction_pct": 74.14929773555546
+    },
+    "temporary_bytes": {
+      "before": 0,
+      "after": 0,
+      "factor": null,
+      "reduction_pct": null
+    }
+  },
+  "runs": 3,
+  "platform": "macOS 26.4.1 arm64",
+  "python": "3.14.5",
+  "pandas": "3.0.5",
+  "before_env": {},
+  "after_env": {
+    "MallocLargeCache": "0"
+  },
+  "streams": [
+    "retails/partsupp",
+    "donor/projects",
+    "codebase_comments/Method",
+    "donor/donations"
+  ]
+}

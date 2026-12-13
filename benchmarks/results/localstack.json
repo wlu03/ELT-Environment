@@ -1,0 +1,38 @@
+{
+  "benchmark": "s3_service",
+  "runs": 3,
+  "tasks": 75,
+  "inputs": 129,
+  "bytes": 311371294,
+  "sha256": "0d9271be6376b6b4d3fccf092084a1314d39e79eebb5b56f1407571f5ade2344",
+  "before": {
+    "wall_s": 79.928096625139,
+    "docker_client_cpu_s": 4.550000000000001,
+    "container_cpu_s": 75.24136000000003
+  },
+  "after": {
+    "wall_s": 18.864840627997182,
+    "docker_client_cpu_s": 1.3400000000000034,
+    "container_cpu_s": 19.29219700000001
+  },
+  "memory_replay": {
+    "benchmark": "s3_service",
+    "runs": 3,
+    "tasks": 75,
+    "inputs": 129,
+    "bytes": 311371294,
+    "sha256": "0d9271be6376b6b4d3fccf092084a1314d39e79eebb5b56f1407571f5ade2344",
+    "before": {
+      "wall_s": 77.71386362751946,
+      "docker_client_cpu_s": 4.300000000000015,
+      "container_cpu_s": 73.21814600000006,
+      "container_peak_bytes": 620097536
+    },
+    "after": {
+      "wall_s": 21.675675002974458,
+      "docker_client_cpu_s": 1.450000000000001,
+      "container_cpu_s": 22.346615999999987,
+      "container_peak_bytes": 631099392
+    }
+  }
+}
