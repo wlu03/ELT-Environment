@@ -1,0 +1,11 @@
+{
+  "consistent": 810,
+  "consistent_by_model": {
+    "inkling": 106,
+    "inkling-mini": 704
+  },
+  "missing_per_task": 1,
+  "summaries": 818,
+  "through_utc": "2026-12-10T00:00:00+00:00",
+  "unscored": 7
+}

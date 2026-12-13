@@ -1,0 +1,25 @@
+{
+  "benchmark": "https",
+  "before": {
+    "files": 135,
+    "full_bytes": 32702118,
+    "trailers": 13,
+    "trailer_bytes": 376596,
+    "revalidated_bytes": 32702118,
+    "connections": 418,
+    "sha256": "f475cd60e9a349c12a510ab218783113b2f22e5d41694ab96d05727c02f5b7c0",
+    "runs": 5,
+    "median_wall_s": 0.7098625000799075
+  },
+  "after": {
+    "files": 135,
+    "full_bytes": 32702118,
+    "trailers": 13,
+    "trailer_bytes": 104,
+    "revalidated_bytes": 0,
+    "connections": 1,
+    "sha256": "f475cd60e9a349c12a510ab218783113b2f22e5d41694ab96d05727c02f5b7c0",
+    "runs": 5,
+    "median_wall_s": 0.1528017499949783
+  }
+}
