@@ -1,0 +1,35 @@
+{
+  "rows": 5094182,
+  "duckdb": "1.4.2",
+  "tables": 202,
+  "runs": 3,
+  "files": 208,
+  "output_bytes": 389521821,
+  "verified_sha256": "bd59c6a242d476cfec29b7d83330ec09303742e102da6d15555eb2eadd4a7572",
+  "metrics": {
+    "wall_s": {
+      "before": 15.86257363203913,
+      "after": 13.558380005997606,
+      "factor": 1.169946086849775,
+      "reduction_pct": 14.525975919743106
+    },
+    "cpu_s": {
+      "before": 13.58777525,
+      "after": 11.745389337999999,
+      "factor": 1.156860352516311,
+      "reduction_pct": 13.559143260041784
+    },
+    "peak_rss_bytes": {
+      "before": 1456500736,
+      "after": 668430336,
+      "factor": 2.178986586270076,
+      "reduction_pct": 54.10710619785091
+    },
+    "container_wall_s": {
+      "before": 16.257880458957516,
+      "after": 13.876984791946597,
+      "factor": 1.171571541131374,
+      "reduction_pct": 14.644563742619532
+    }
+  }
+}

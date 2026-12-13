@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 
-import pandas as pd
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from sqlglot import exp, parse_one
 import yaml
@@ -35,17 +34,50 @@ from pathlib import Path
 import sys
 import duckdb
 
+CHUNK_TYPES = {
+    'VARCHAR', 'DOUBLE', 'BOOLEAN', 'TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT',
+    'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT',
+}
+
+
+def export(query, path):
+    # Pandas chooses some formats (especially timestamp precision) across a
+    # whole column. Keep that behavior, including duplicate label handling.
+    names = [column[0] for column in query.description]
+    if len(names) != len(set(names)) or any(
+        str(column[1]) not in CHUNK_TYPES for column in query.description
+    ):
+        query.fetchdf().to_csv(path, index=False)
+        return
+
+    with path.open('w', encoding='utf-8', newline='') as output:
+        first = True
+        while True:
+            frame = query.fetch_df_chunk(16)  # 16 DuckDB vectors, normally 32,768 rows.
+            if first or len(frame):
+                frame.to_csv(output, index=False, header=first)
+            if not len(frame):
+                return
+            first = False
+            del frame
+
+
 with duckdb.connect('/duckdb/warehouse.duckdb', read_only=True, config={
     'enable_external_access': 'false', 'threads': '1', 'memory_limit': '768MB',
     'temp_directory': '/results/.spill',
 }) as database:
     for index, sql in enumerate(json.loads(sys.argv[1])):
+        dest = Path('/results') / f'{index}.csv'
+        pending = dest.with_suffix('.pending')
         try:
-            results = database.execute(sql).fetchdf()
+            export(database.execute(sql), pending)
         except (duckdb.CatalogException, duckdb.BinderException, duckdb.ConversionException) as error:
+            # A conversion can fail after successful batches. A partial CSV
+            # would be graded as a submitted mart instead of unreadable.
+            pending.unlink(missing_ok=True)
             print(f'Mart {index} could not be read: {type(error).__name__}', file=sys.stderr)
             continue
-        results.to_csv(Path('/results') / f'{index}.csv', index=False)
+        pending.replace(dest)
 """
 
 
@@ -68,6 +100,8 @@ def mart_queries(evaluation: Path, task: str, marts: list[str]) -> list[str]:
 
 def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output: Path, *,
                   timeout: float = 240):
+    import pandas as pd
+
     outputs = sorted(gold.glob("*.csv"))
     if not outputs:
         raise ValueError(f"{task}: no benchmark reference outputs")
@@ -85,6 +119,8 @@ def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output
     evaluator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evaluator)
     sort_keys = evaluator.load_sort_keys(str(evaluation / "sort_key.json")).get(task, {})
+    read_csv = (getattr(evaluator, "read_comparison_csv", None)
+                or getattr(evaluator, "read_table_csv", None))
     tables = {}
     for index, path in enumerate(outputs):
         observed = output / f"{index}.csv"
@@ -92,9 +128,17 @@ def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output
             tables[path.stem] = {"match": False, "status": "unreadable"}
             continue
         keys = sort_keys.get(path.stem, [])
-        expected = evaluator.sort_by_keys(pd.read_csv(path, dtype=str), keys)
-        actual = evaluator.sort_by_keys(pd.read_csv(observed, dtype=str), keys)
-        tables[path.stem] = evaluator.check_corretness(expected, actual)
+        expected = read_csv(path) if read_csv else pd.read_csv(path, dtype=str)
+        actual = read_csv(observed) if read_csv else pd.read_csv(observed, dtype=str)
+        if hasattr(evaluator, "compare_frames"):
+            tables[path.stem] = evaluator.compare_frames(expected, actual, keys)
+        else:
+            # Older upstream checkouts expose only the individual steps.
+            tables[path.stem] = evaluator.check_corretness(
+                evaluator.sort_by_keys(expected, keys), evaluator.sort_by_keys(actual, keys)
+            )
+        # Release both sets of CSV buffers before reading the next mart.
+        del expected, actual
     return tables
 
 
