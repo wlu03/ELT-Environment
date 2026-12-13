@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import time
 from collections import defaultdict
@@ -16,6 +15,7 @@ from tenacity import RetryError
 from typing_extensions import Self
 
 from sweagent import __version__, get_agent_commit_hash, get_rex_commit_hash, get_rex_version
+from sweagent.agent.checkpoint import save_agent
 from sweagent.agent.history_processors import DefaultHistoryProcessor, HistoryProcessor
 from sweagent.agent.hooks.abstract import AbstractAgentHook, CombinedAgentHook
 from sweagent.agent.models import (
@@ -88,10 +88,9 @@ class TemplateConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_template_jinja_syntax(self) -> Self:
-        template_fields = [field for field in self.model_fields.keys() if field.endswith("_template")]
-        for field in template_fields:
-            value = getattr(self, field)
-            _warn_probably_wrong_jinja_syntax(value)
+        for name in type(self).model_fields:
+            if name.endswith("_template"):
+                _warn_probably_wrong_jinja_syntax(getattr(self, name))
         return self
 
     @model_validator(mode="after")
@@ -465,30 +464,7 @@ class Agent:
         This includes the history, the environment state, and the model stats.
         """
 
-        def get_attempt_data(attempt_idx: int) -> dict[str, Any]:
-            """Get data saved for every attempt"""
-            assert self._env is not None
-            # The deepcopy here is important because else the
-            # data["info"]["model_stats"] update will create havoc!
-            attempt_data = copy.deepcopy(
-                {
-                    "trajectory": self._trajectory_by_attempt[attempt_idx],
-                    "history": self._history_by_attempt[attempt_idx],
-                    "info": self._info_by_attempt[attempt_idx],
-                }
-            )
-            attempt_data["replay_config"] = (
-                self.replay_config.model_dump_json() if self.replay_config is not None else None
-            )
-            attempt_data["environment"] = self._env.name
-            return attempt_data
-
-        data = {
-            **get_attempt_data(0),
-        }
-
-        assert self.traj_path is not None
-        self.traj_path.write_text(json.dumps(data, indent=2))
+        save_agent(self)
 
     def get_model_requery_history(
         self, error_template: str, *, output: str, **kwargs: str | int | float | bool | None
