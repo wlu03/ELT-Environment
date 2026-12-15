@@ -56,6 +56,11 @@ S3_MISSING_BUCKET = re.compile(
 class DbtReplayError(RuntimeError):
     """Hidden dbt execution could not produce a reliable grading result."""
 
+
+class DbtReplayMemoryError(DbtReplayError):
+    """DuckDB reported memory exhaustion in a structured dbt error event."""
+
+
 READ_WAREHOUSE = """
 import json
 import sys
@@ -224,10 +229,10 @@ def dbt_replay_status(result: subprocess.CompletedProcess) -> str:
         if info.get("level") in ("error", "fatal"):
             data = event.get("data")
             errors.append((info.get("name"), data if isinstance(data, dict) else {}, info.get("msg", "")))
-    if any(
-        DBT_RUNTIME_ERROR.search(str(data.get("exc") or data.get("msg") or message))
-        for _, data, message in errors
-    ):
+    messages = [str(data.get("exc") or data.get("msg") or message) for _, data, message in errors]
+    if result.returncode in (1, 2) and any("out of memory error:" in msg.casefold() for msg in messages):
+        return "memory_error"
+    if any(DBT_RUNTIME_ERROR.search(msg) for msg in messages):
         return "grader_error"
     if result.returncode == 0:
         return "success"
@@ -283,6 +288,10 @@ def run_dbt(storage: Path, root: Path, project: Path, population: str, *,
         )
         raise DbtReplayError from error
     status = dbt_replay_status(result)
+    if status == "memory_error":
+        log_dbt(population, "grader_error", error="duckdb_out_of_memory", memory_gb=memory_gb,
+                returncode=result.returncode, stdout=log_tail(result.stdout), stderr=log_tail(result.stderr))
+        raise DbtReplayMemoryError
     log_dbt(population, status, returncode=result.returncode,
             stdout=log_tail(result.stdout), stderr=log_tail(result.stderr))
     if status == "grader_error":

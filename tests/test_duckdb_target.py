@@ -146,6 +146,53 @@ class DuckDBTargetTests(unittest.TestCase):
         self.assertEqual(agent_image(AgentConfig(agent="openhands"), "duckdb"), "elt-openhands-duckdb:1.66.0")
         self.assertEqual(agent_image(AgentConfig(agent="openhands", image="custom"), "duckdb"), "custom")
 
+    def test_memory_retry_uses_a_clean_load_and_never_grades_partial_replay(self):
+        oom = subprocess.CompletedProcess([], 1, json.dumps({
+            "info": {"name": "RunResultError", "level": "error"},
+            "data": {"msg": "Out of Memory Error: failed to pin block of size 256.0 KiB"},
+        }), "")
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        for rows, reload_rows, dbt_results, limits, succeeds in (
+            (1, 1, [oom, ok], [2, 5], True),
+            (1, 1, [oom, oom], [2, 5], False),
+            (1, 0, [oom], [2], False),
+            (50_000_000, None, [oom], [5], False),
+            (1, None, [subprocess.CompletedProcess([], 137, "", "")], [2], False),
+        ):
+            with self.subTest(rows=rows, reload_rows=reload_rows, limits=limits, succeeds=succeeds), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                public = duckdb_task(root / "bundle")
+                (root / "table.json").write_text(json.dumps({"t": {"stream": rows}}))
+                (root / "mart.csv").write_text("key\n1\n")
+                request = {"release_dir": str(root / "bundle"), "task_id": "t", "destination": "duckdb",
+                           "files": {"elt/dbt_project.yml": "name: test"}}
+                runtime = {**request, "definition_id": CONNECTOR, "evaluation": str(root),
+                           "gold": str(root), "development_receipt": str(root / "development.json")}
+                with (
+                    patch("elt_environment.elt_bench_grader.read_task",
+                          return_value=SimpleNamespace(public_dir=public, destination="duckdb")),
+                    patch("elt_environment.elt_bench_grader.registered_submission",
+                          return_value=(root / "store", {"connection": {}}, ["connection"])),
+                    patch("elt_environment.elt_bench_grader.development_sync_statuses",
+                          return_value={"connection": "succeeded"}),
+                    patch("elt_environment.elt_bench_grader.replay_rows",
+                          side_effect=[{"stream": rows}, {"stream": reload_rows}]) as load,
+                    patch("elt_environment.duckdb_grader.sandbox", side_effect=dbt_results) as dbt,
+                    patch("elt_environment.elt_bench_grader.compare_marts",
+                          return_value={"mart": {"match": True}}) as compare,
+                    patch("sys.stderr"),
+                ):
+                    if succeeds:
+                        self.assertEqual(replay(request, runtime, Mock(), root)["reward"], 1.0)
+                        compare.assert_called_once()
+                    else:
+                        with self.assertRaises(DbtReplayError):
+                            replay(request, runtime, Mock(), root)
+                        compare.assert_not_called()
+                self.assertEqual([c.kwargs["memory_gb"] for c in dbt.call_args_list], limits)
+                self.assertEqual(load.call_count, 1 if reload_rows is None else 2)
+
     def test_duckdb_replaces_the_swe_bulk_sync_steps(self):
         path = PROJECT_ROOT / "agents/SWE-agent/config/elt_fc.yaml"
         original = yaml.safe_load(path.read_text())["agent"]["templates"]["instance_template"]

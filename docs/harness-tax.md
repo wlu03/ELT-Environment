@@ -52,6 +52,15 @@ between both conditions. A discarded action never reaches the worker.
 When sampling itself times out, the attempt is unscored and the usual
 infrastructure retry policy applies.
 
+Grader revision 3 ignores newly created diagnostic CSVs, text notes and
+selected helper files outside the project. It still checks supplied inputs
+and only collects declarative pipeline files. Spider's DuckDB instructions
+now direct the agent to verify tables in place. If a 2 GiB dbt replay reports
+a DuckDB memory error, the grader reloads an empty warehouse, rechecks the
+source counts, and retries the same submission once at 5 GiB. SQL errors
+and timeouts do not trigger this retry. Use fresh output directories for
+this revision.
+
 ## Setup and run
 
 Use the existing worktrees or check out both branches in a fresh clone. Use

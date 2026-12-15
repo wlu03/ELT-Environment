@@ -418,6 +418,13 @@ def main():
         print(f"Validated upstream assets for {len(tasks)} of {len(roster)} tasks", flush=True)
         if args.check:
             return
+        # Reject an older suite before report() could overwrite its scoreboard.
+        previous = output / "suite_summary.json"
+        if not args.smoke and previous.is_file():
+            saved = read(previous)
+            if (saved.get("elt_bench_grader_version") != ELT_BENCH_GRADER_VERSION
+                    or saved.get("agent") != args.agent or saved.get("model") != model):
+                parser.error("The saved suite uses another grader, agent or model. Use a fresh --output.")
         if not args.smoke and not inkling_tokenizer_ready(model):
             parser.error(f"{model} requires Cookbook support for the H200k tokenizer.")
         url = environment_variables()["AIRBYTE_HARNESS_URL"]

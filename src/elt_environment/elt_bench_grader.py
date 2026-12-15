@@ -20,7 +20,7 @@ from elt_taskgen.runtime.airbyte import (
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import (
-    DbtReplayError, dbt_package_manifest, fresh_storage, local_dbt_package, registered_submission,
+    DbtReplayError, DbtReplayMemoryError, dbt_package_manifest, fresh_storage, local_dbt_package, registered_submission,
     reward, run_dbt, sandbox, settle_jobs, stage_submission, warehouse_rows,
 )
 from elt_environment.duckdb_target import duckdb_config
@@ -28,7 +28,7 @@ from elt_environment.elt_bench_comparison import compare_csv
 from elt_environment.tasks import read_task
 
 
-ELT_BENCH_GRADER_VERSION = 2
+ELT_BENCH_GRADER_VERSION = 3
 
 
 EXPORT_MARTS = """
@@ -268,10 +268,14 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
 
     submission = temp / "submission"
     project = stage_submission(request["files"], submission)
+
+    def load_rows():
+        return replay_rows(client, sorted(registered), connections, store, config["schema"], counts,
+                           sync_timeout=runtime.get("sync_timeout_s", 1500))
+
     with airbyte_lease("elt-bench-grading.lock", store.parent):
         try:
-            actual = replay_rows(client, sorted(registered), connections, store, config["schema"], counts,
-                                 sync_timeout=runtime.get("sync_timeout_s", 1500))
+            actual = load_rows()
         except AirbyteSyncFailure as error:
             print(f"ELT-Bench Airbyte replay job {error.job_id} ended with {error.status}", file=sys.stderr)
             return {"label_valid": False, "reason_code": "airbyte_replay_incomplete"}
@@ -282,8 +286,22 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
             install_packages = prepare_dbt_packages(submission, project, dbt_utils)
             timeout = runtime.get("dbt_timeout_s", 240)
             memory_gb = 5 if sum(counts.values()) >= 50_000_000 else 2
-            run_dbt(store, submission, project, "elt_bench",
-                    install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
+            try:
+                run_dbt(store, submission, project, "elt_bench",
+                        install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
+            except DbtReplayMemoryError:
+                if memory_gb >= 5:
+                    raise
+                # Wide inputs can exceed the small-task cap. Never reuse partial marts,
+                # incremental state or a failed replay's raw tables for the second run.
+                print("DuckDB ran out of memory. Retrying from a clean load at 5 GiB.", file=sys.stderr)
+                try:
+                    if load_rows() != counts:
+                        raise DbtReplayError("clean retry did not reproduce the source counts")
+                except AirbyteSyncFailure as error:
+                    raise DbtReplayError("clean retry could not reload the source tables") from error
+                run_dbt(store, submission, project, "elt_bench",
+                        install_packages=install_packages, timeout=timeout, memory_gb=5)
             tables = compare_marts(store, evaluation, gold, task_id, temp / "marts", timeout=timeout)
             print(json.dumps({"stage": "t", "marts": tables}), file=sys.stderr)
         elif el:
