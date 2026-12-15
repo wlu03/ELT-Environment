@@ -17,7 +17,7 @@ every database it:
      ``docker exec`` into the per-task container, so the agent only sees
      paths under ``/workspace`` and only its own container's filesystem.
      The host process owns the LLM call but never executes agent-issued
-     work itself.
+     work itself. A separate submit tool records the final outcome.
   4. Streams the run, captures the trajectory, and writes
      ``codex/result.json`` plus ``codex/stats.json`` with the transcript,
      turn count, token usage, and final status.
@@ -35,7 +35,6 @@ import codecs
 import datetime
 import json
 import logging
-import os
 import posixpath
 import shlex
 import shutil
@@ -51,6 +50,7 @@ from agents import (
     ApplyPatchOperation,
     ApplyPatchResult,
     ApplyPatchTool,
+    MaxTurnsExceeded,
     ModelSettings,
     Runner,
     ShellCallOutcome,
@@ -58,7 +58,10 @@ from agents import (
     ShellCommandRequest,
     ShellResult,
     ShellTool,
+    StopAtTools,
+    Usage,
     apply_diff,
+    function_tool,
 )
 
 AGENTS_DIR = Path(__file__).resolve().parents[1]
@@ -67,6 +70,7 @@ if str(AGENTS_DIR) not in sys.path:
 
 from common import (  # noqa: E402
     DestinationPreparationError,
+    Submission,
     adapt_prompt,
     destination_choices,
     get_destination,
@@ -131,8 +135,9 @@ TOOL USAGE:
   - apply_patch: create, update, move, or delete files using the V4A diff
     format. Use this for all file edits.
 
-First, you should _always_ include a general thought about what you're going to do next.
-Then issue the corresponding tool call. Wait for the tool result before continuing with more discussion and commands.
+Use a tool in every turn. A progress message alone will pause work.
+Wait for the tool result before deciding the next step. Call submit on its
+own after verifying both stages or reaching a genuine blocker.
 """
 
 TASK_INSTRUCTION = """We're currently building the ELT pipeline using Airbyte Terraform and DBT. Here's the detailed instruction:
@@ -159,7 +164,7 @@ INSTRUCTIONS:
 4. Run the DBT Project: Execute `dbt run` to apply transformations and generate the final data models in Snowflake, fixing any errors reported by DBT.
 5. Terminate the Task: Terminate the task if all transformations align with data_model.yaml and the final tables in Snowflake are accurate and verified. Alternatively, terminate if you are unable to resolve the issues after multiple retries.
 
-When done (or giving up), print a single final line:
+Call submit with a message reporting the outcome:
     RESULT: SUCCESS   — pipeline built and final tables populated
     RESULT: FAIL: <short reason>
 """
@@ -477,6 +482,8 @@ class TrajectoryRecorder:
         self.usage: dict[str, Any] | None = None
         self.is_error: bool = False
         self.final_text: str = ""
+        self.submission = Submission("submit")
+        self.combined_usage = Usage()
 
     @staticmethod
     def _safe_dump(obj: Any) -> Any:
@@ -598,6 +605,8 @@ class TrajectoryRecorder:
             usage_obj = None
         if usage_obj is None:
             return
+        self.combined_usage.add(usage_obj)
+        usage_obj = self.combined_usage
         snapshot: dict[str, Any] = {}
         for field in (
             "requests",
@@ -619,6 +628,56 @@ class TrajectoryRecorder:
 
 
 # ---------- the main loop ----------
+
+def build_agent(name, system_prompt, model, container_name, recorder):
+    @function_tool
+    def submit(message: str) -> str:
+        """Finish this task with a brief report of verified work or a blocker."""
+        recorder.submission.message = message
+        return message
+
+    return Agent(
+        name=name,
+        instructions=system_prompt,
+        tools=[*build_tools(container_name), submit],
+        tool_use_behavior=StopAtTools(stop_at_tool_names=["submit"]),
+        model=model,
+        model_settings=ModelSettings(),
+    )
+
+
+async def run_until_submitted(agent, recorder: TrajectoryRecorder, prompt: str, max_turns: int) -> None:
+    history = prompt
+    remaining = max_turns
+    while remaining > 0:
+        result = Runner.run_streamed(agent, input=history, max_turns=remaining)
+        progressed = False
+        try:
+            async for event in result.stream_events():
+                if event.type == "run_item_stream_event":
+                    item = event.item
+                    if item.type == "tool_call_output_item" and recorder._attr(item.raw_item, "type") in {
+                        "shell_call_output", "apply_patch_call_output",
+                    }:
+                        progressed = True
+                    recorder.record_run_item(item)
+        except MaxTurnsExceeded:
+            return
+        finally:
+            recorder.finalize_usage(result)
+        if recorder.submission.message is not None:
+            recorder.final_text = recorder.submission.message
+            return
+        remaining -= max(1, len(result.raw_responses))
+        if remaining <= 0:
+            return
+        follow_up = recorder.submission.follow_up(progressed=progressed)
+        if not follow_up:
+            return
+        # Preserve native shell/patch calls and outputs, including the original IDs.
+        history = [*result.to_input_list(), {"role": "user", "content": follow_up}]
+        recorder.turns.append({"type": "continuation", "text": follow_up})
+
 
 async def run_task(
     db: str,
@@ -703,17 +762,8 @@ async def _run_task_body(
         container_workdir=CONTAINER_WORKDIR,
     )
 
-    tools = build_tools(container_name)
-
-    agent = Agent(
-        name=f"codex-{db}",
-        instructions=system_prompt,
-        tools=tools,
-        model=model,
-        model_settings=ModelSettings(),
-    )
-
     recorder = TrajectoryRecorder()
+    agent = build_agent(f"codex-{db}", system_prompt, model, container_name, recorder)
     destination_name = get_destination(destination).display_name
     prompt = (
         f"Build the ELT pipeline for the `{db}` now. "
@@ -722,33 +772,12 @@ async def _run_task_body(
         f"{adapt_prompt(TASK_INSTRUCTION, destination)}"
     )
 
-    run_result: Any = None
     try:
-        run_result = Runner.run_streamed(agent, input=prompt, max_turns=max_turns)
-        async for event in run_result.stream_events():
-            etype = getattr(event, "type", "")
-            if etype == "run_item_stream_event":
-                try:
-                    recorder.record_run_item(event.item)
-                except Exception:
-                    logger.exception("recorder failed for item %r", event.item)
-            elif etype == "agent_updated_stream_event":
-                new_agent = getattr(event, "new_agent", None)
-                logger.debug("agent updated: %r", new_agent)
-            # raw_response_event tokens are noisy; ignore.
+        await run_until_submitted(agent, recorder, prompt, max_turns)
     except Exception as e:
         logger.exception("Codex session raised: %s", e)
         recorder.record_error(e)
     finally:
-        if run_result is not None:
-            try:
-                recorder.finalize_usage(run_result)
-            except Exception:
-                logger.exception("failed to read run usage")
-            if not recorder.final_text:
-                final = getattr(run_result, "final_output", None)
-                if final:
-                    recorder.final_text = str(final)
         stop_container(container_name)
 
     # Persist result.
@@ -757,7 +786,7 @@ async def _run_task_body(
         "instance_id": instance_id,
         "db": db,
         "model": model,
-        "finished": not recorder.is_error,
+        **recorder.submission.result(error=recorder.is_error),
         "num_turns": recorder.num_turns,
         "total_cost_usd": recorder.total_cost_usd,
         "usage": recorder.usage,

@@ -118,6 +118,29 @@ async def minimax_model_reply(session: AgentSession):
 
 
 async def model_reply(session: AgentSession, agent: str):
+    if agent == "codex-cli":
+        # Exercise a text-only turn, exact thread resume and an explicit submission.
+        for step in range(4):
+            pending = await session.next_request()
+            if pending is None or pending.request.protocol != "responses":
+                raise AssertionError("Codex CLI stopped before submission")
+            request = pending.request
+            message = {"role": "assistant", "content": "Applying now."}
+            if step == 1:
+                if "Applying now." not in str(request.messages):
+                    raise AssertionError("Codex CLI lost the original thread")
+                message = {"role": "assistant", "content": "", "tool_calls": [action(request, BUILD)]}
+            elif step == 2:
+                if not any("elt-fixture-complete" in text_content(m["content"])
+                           for m in request.messages if m["role"] == "tool"):
+                    raise AssertionError("Codex CLI lost the fixture tool result")
+                message = {"role": "assistant", "content": "", "tool_calls": [action(request, "/tmp/elt-submit")]}
+            elif step == 3:
+                message = {"role": "assistant", "content": "Fixture verified."}
+            pending.reply.set_result(completion(request, message, pending.observation.length, 20))
+        if await session.next_request() is not None or worker_result(session)["continuations"] != 1:
+            raise AssertionError("Codex CLI did not finish after a single continuation")
+        return
     if agent == "minimax-code":
         await minimax_model_reply(session)
         return
@@ -131,7 +154,7 @@ async def model_reply(session: AgentSession, agent: str):
                 raise AssertionError(f"{agent} exited before returning the fixture tool result")
             return
         request = pending.request
-        expected = "responses" if agent == "codex-cli" else "chat"
+        expected = "chat"
         if request.protocol != expected:
             raise AssertionError(f"{agent} used {request.protocol}, expected {expected}")
         if agent == "deep-agents" and any(tool["name"] == "task" for tool in request.tools):

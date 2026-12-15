@@ -79,6 +79,8 @@ queries. The loader and dbt share the same file at /duckdb/warehouse.duckdb.
 Keep the dbt project in /workspace/elt or in a new directory directly under
 /workspace. Set profile: elt_environment in dbt_project.yml and pass
 --profiles-dir /workspace to dbt. The installed profile writes to elt_models.
+Keep /workspace/profiles.yml unchanged. Add Terraform resources in separate
+.tf files under /workspace/elt. Keep temporary checks under /workspace/elt.
 To create a starter project without interactive profile setup, run
 `dbt init <name> --skip-profile-setup`. Leave one project with your actual models.
 """
@@ -225,12 +227,24 @@ def configure_spider_duckdb(agent, spec: dict) -> None:
     from spider_agent.agent.prompts import ELT_SYSTEM
 
     agent._AVAILABLE_ACTION_CLASSES = [Bash, Terminate, CreateFile, EditFile, LOCAL_DB_SQL]
-    actions = "".join(action.get_action_description().replace(
-        'database.sqlite', '/duckdb/warehouse.duckdb',
-    ).replace('data.sqlite', '/duckdb/warehouse.duckdb').replace('output="directly"', 'output="direct"').replace(
-        "SELECT name FROM sqlite_master WHERE type='table'", "SHOW ALL TABLES",
-    ) for action in agent._AVAILABLE_ACTION_CLASSES)
+    descriptions = {
+        Terminate: """
+## Terminate Action
+After verifying the pipeline, use Terminate(output="SUCCESS"). If blocked after
+retries, use Terminate(output="FAIL"). Leave the SQL models in the dbt project
+and the tables in DuckDB. No separate export is needed.
+""",
+        LOCAL_DB_SQL: """
+## SQL Action
+Inspect DuckDB after the syncs have finished. To list tables use
+LOCAL_DB_SQL(file_path="/duckdb/warehouse.duckdb", command="SHOW ALL TABLES", output="direct")
+Use output="direct" and limit row previews.
+""",
+    }
+    actions = "".join(descriptions.get(action) or action.get_action_description()
+                      for action in agent._AVAILABLE_ACTION_CLASSES)
     prompt = duckdb_sync_steps(ELT_SYSTEM.replace("Snowflake", "DuckDB"))
+    prompt = prompt.replace("destinations in {work_dir}/elt/main.tf", "destinations in {work_dir}/elt/resources.tf")
     for action in ("SF_SAMPLE_ROWS", "SF_GET_TABLES", "SNOWFLAKE_EXEC_SQL"):
         prompt = prompt.replace(action, "LOCAL_DB_SQL")
     agent.system_message = prompt.format(
@@ -542,7 +556,8 @@ async def run_sdk(spec: dict, root: Path):
     )
     result_data = json.loads(result.read_text())
     Path(spec["result_file"]).write_text(json.dumps(result_data))
-    if not result_data.get("finished", False):
+    incomplete = agent in {"openhands", "codex"} and result_data.get("exit_status") == "incomplete"
+    if not result_data.get("finished", False) and not incomplete:
         raise RuntimeError("vendored SDK reported an unsuccessful session")
 
 
@@ -559,7 +574,7 @@ def start_duckdb_model_relay(spec: dict) -> None:
 
 
 def run_shortlist(spec: dict) -> None:
-    """Run an unmodified agent loop inside the existing private DuckDB runtime."""
+    """Use the checkout's launcher with the image's pinned client binaries."""
     if spec["destination"] != "duckdb":
         raise ValueError("the shortlist workers require a DuckDB task")
     network = subprocess.check_output(
@@ -575,12 +590,14 @@ def run_shortlist(spec: dict) -> None:
     prompt = SHORTLIST_TASK + DUCKDB_INSTRUCTIONS
     if spec.get("agent_feedback"):
         prompt += "\nAfter applying Terraform, run python /workspace/check_streams.py.\n"
+    launcher = (Path(spec["agents_root"]) / "harnesses/run.py").resolve(strict=True)
     command = [
         "docker", "run", "--rm", "-i", "--pull=never", "--name", spec["container_name"],
         "--network", spec["network"], "--network-alias", "elt-solver", *PRIVATE_SDK_DOCKER_FLAGS,
         "--pids-limit=256", "--memory=4g", "--cpus=2",
         "--tmpfs", "/tmp:rw,exec,nosuid,size=768m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
         "-v", f"{workspace}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
+        "-v", f"{launcher}:/opt/elt/run_harness.py:ro",
         "-w", "/workspace", "-e", "ELT_BRIDGE_TOKEN",
         "--entrypoint", "/opt/elt/harness-python/bin/python", spec["image"], "/opt/elt/run_harness.py",
     ]
@@ -606,11 +623,12 @@ def run_shortlist(spec: dict) -> None:
         Path(spec["result_file"]).write_text(json.dumps({
             "agent": spec["agent"], "finished": code == 0 and result["finished"],
             "exit_status": result["exit_status"],
+            **({"continuations": result["continuations"]} if "continuations" in result else {}),
         }))
     if code:
         raise subprocess.CalledProcessError(code, command)
     if receipt is None:
-        raise RuntimeError("shortlist harness did not report a result. Rebuild the shortlist image.")
+        raise RuntimeError("shortlist harness did not report a result")
 
 
 def configure_codex_duckdb(upstream, spec: dict) -> None:
@@ -651,7 +669,7 @@ def configure_openhands_duckdb(upstream, spec: dict) -> None:
     upstream.AGENT_SERVER_PORT = spec["duckdb_control_port"]
     upstream.prepare_destination = lambda *_: "elt_models"
     upstream.get_destination = lambda _: types.SimpleNamespace(display_name="DuckDB")
-    upstream.TASK_INSTRUCTION = duckdb_sync_steps(upstream.TASK_INSTRUCTION) + DUCKDB_INSTRUCTIONS
+    upstream.TASK_INSTRUCTION = duckdb_sync_steps(upstream.TASK_INSTRUCTION) + duckdb_elt_instructions(spec)
 
     def start_container(name, workspace, port, session_key, env_extra=None):
         start_duckdb_model_relay(spec)

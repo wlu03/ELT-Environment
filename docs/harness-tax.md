@@ -28,6 +28,30 @@ Namespace reset failures are treated as infrastructure failures in both arms
 when using the ELT-Environment coordinator. Do not use standalone legacy
 cloud entrypoints for the paired evaluation.
 
+## Submission and recovery
+
+The submission changes apply to new runs from this checkout. Keep their
+results separate from the original study. The launcher is mounted read-only
+from the checkout so a new run can reuse the pinned client images.
+
+| Harness | Required submission | How the harness continues after a progress update |
+| --- | --- | --- |
+| OpenHands | A native `finish` action with a successful matching observation | Send a follow-up in the same conversation. Set its title before the first request so naming the conversation costs no model call. |
+| Codex SDK | A call to the `submit` function in OpenAI Agents SDK 0.22.3 | Carry the SDK input history forward, including tool calls and results. |
+| Codex CLI | A successful standalone `/tmp/elt-submit` command through `exec_command`, then a final report | Resume the exact thread ID from the attempt. Thread storage disappears with the task container. |
+
+These runners allow up to three consecutive follow-ups without tool activity.
+All requests count against the same model and time limits. Look for
+`submission_continuations` and `solver_exit_status/submitted` or
+`solver_exit_status/incomplete` in the task metrics. A reported blocker
+can be submitted. The grader still replays saved work, including partial
+work when turns run out. A submission alone earns no credit.
+
+The bridge allows one retry per malformed or truncated response, shared
+between both conditions. A discarded action never reaches the worker.
+When sampling itself times out, the attempt is unscored and the usual
+infrastructure retry policy applies.
+
 ## Setup and run
 
 Use the existing worktrees or check out both branches in a fresh clone. Use

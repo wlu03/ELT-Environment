@@ -3,8 +3,9 @@
 The shortlist solvers run in the same private DuckDB task environment as the
 existing SWE-agent, OpenHands, and Claude Agent SDK solvers. The task sources,
 Airbyte gateway, artifact collection, and benchmark graders stay the same.
-`codex-cli` is the actual CLI. It is distinct from the original `codex`
-OpenAI Agents SDK runner.
+`codex-cli` runs the CLI. The `codex` runner uses the OpenAI Agents SDK.
+See [submission and recovery](../../docs/harness-tax.md#submission-and-recovery)
+for how each runner handles a reply with no tool call.
 
 | `--agent` | Pinned implementation | Model transport |
 | --- | --- | --- |

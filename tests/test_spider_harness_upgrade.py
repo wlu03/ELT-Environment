@@ -77,6 +77,20 @@ class SpiderHarnessTests(unittest.TestCase):
             self.assertEqual(env.step.call_count, 2)
             self.assertEqual(model.call_count, 2)
 
+    def test_duckdb_action_space_submits_pipeline_without_csv_export(self):
+        from elt_environment.agent_worker import configure_spider_duckdb
+
+        agent, _, _ = self.setup_run([], lambda _: ("", True))
+        with patch.object(sys, "path", [str(SPIDER_ROOT), *sys.path]):
+            configure_spider_duckdb(agent, {})
+        prompt = agent.history_messages[0]["content"][0]["text"]
+        self.assertIn('Terminate(output="SUCCESS")', prompt)
+        self.assertIn('output="direct"', prompt)
+        self.assertIn("/workspace/elt/resources.tf", prompt)
+        self.assertNotIn(".csv", prompt)
+        self.assertNotIn("sqlite", prompt.lower())
+        self.assertNotIn("Snowflake", prompt)
+
     def test_environment_completion_on_first_observation_is_not_reexecuted(self):
         agent, env, model = self.setup_run(
             [bash("echo ready")], lambda _: ("completed", True),

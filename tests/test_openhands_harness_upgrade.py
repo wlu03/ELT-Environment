@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 def sdk_available():
@@ -45,6 +45,58 @@ class OpenHandsHarnessTests(unittest.TestCase):
         tools = {tool.name: tool.params for tool in remote.tools}
         self.assertEqual(set(tools), {"file_editor", "terminal", "grep", "glob"})
         self.assertEqual(tools["terminal"]["max_observation_wait_seconds"], 120)
+        self.assertIn("FinishTool", remote.include_default_tools)
+
+    def test_only_a_matching_finish_observation_submits_the_task(self):
+        from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent
+        from openhands.sdk.llm import Message, MessageToolCall, TextContent
+        from openhands.sdk.tool.builtins import FinishAction, FinishExecutor
+
+        recorder = self.runner.TrajectoryRecorder()
+        action = FinishAction(message="Verified the two stages")
+        event = ActionEvent(
+            thought=[], tool_name="finish", tool_call_id="call_end", action=action,
+            tool_call=MessageToolCall(id="call_end", name="finish", arguments=action.model_dump_json(),
+                                      origin="completion"), llm_response_id="response_end",
+        )
+        observation = ObservationEvent(
+            observation=FinishExecutor()(action), action_id=event.id,
+            tool_name="finish", tool_call_id="call_end",
+        )
+        text = MessageEvent(source="agent", llm_message=Message(
+            role="assistant", content=[TextContent(text="RESULT: SUCCESS")],
+        ))
+        conversation = Mock()
+
+        def finish():
+            recorder.record(event)
+            recorder.record(observation.model_copy(update={"tool_call_id": "different"}))
+            self.assertIsNone(recorder.submission.message)
+            recorder.record(observation)
+
+        actions = iter((lambda: recorder.record(text), finish))
+        conversation.run.side_effect = lambda: next(actions)()
+        asyncio.run(self.runner.run_until_submitted(conversation, recorder, "Build", 10))
+        self.assertEqual(conversation.send_message.call_count, 2)
+        self.assertEqual(recorder.final_text, action.message)
+        self.assertEqual(recorder.submission.result(error=False), {
+            "finished": True, "exit_status": "submitted", "continuations": 1,
+        })
+        self.assertFalse(recorder.submission.result(error=True)["finished"])
+
+    def test_text_only_is_bounded_and_never_counts_as_finish(self):
+        from openhands.sdk.event import MessageEvent
+        from openhands.sdk.llm import Message, TextContent
+
+        for limit, expected_runs in ((20, 4), (2, 2)):
+            recorder = self.runner.TrajectoryRecorder()
+            conversation = Mock()
+            conversation.run.side_effect = lambda recorder=recorder: recorder.record(MessageEvent(
+                source="agent", llm_message=Message(role="assistant", content=[TextContent(text="Applying now.")])
+            ))
+            asyncio.run(self.runner.run_until_submitted(conversation, recorder, "Build", limit))
+            self.assertEqual(conversation.run.call_count, expected_runs)
+            self.assertEqual(recorder.submission.result(error=False)["exit_status"], "incomplete")
 
     def make_view(self, num_batches, *, reuse_ids=False):
         from openhands.sdk.context.view import View

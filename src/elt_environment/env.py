@@ -37,7 +37,6 @@ from elt_environment.agent_worker import UNIQUE_CHAT_TOOL_ID_AGENTS
 from elt_environment.grading import GraderConfig, grade_artifact
 from elt_environment.outcomes import DiscardGroupSignal, GraderOutcome, require_tinker_reward
 from elt_environment.protocol import completion
-from elt_environment.agent_worker import SHORTLIST_AGENTS
 from elt_environment.runner import AgentConfig, AgentFault, AgentSession, SubmissionViolation
 from elt_environment.tasks import TaskRef, discover_tasks, split_by_family
 
@@ -72,6 +71,26 @@ async def run_grader(
     return await loop.run_in_executor(_grader_pool(workers), grade_artifact, *args)
 
 
+@dataclass
+class SessionPolicy(TokenCompleter):
+    """Include sampling waits in the same wall clock as the worker."""
+
+    policy: TokenCompleter
+    session: AgentSession
+
+    async def __call__(self, model_input, stop, *, max_tokens=None):
+        remaining = self.session.remaining_seconds()
+        if remaining <= 0:
+            raise DiscardGroupSignal("agent_wall_timeout")
+        try:
+            async with asyncio.timeout(remaining):
+                if max_tokens is None:
+                    return await self.policy(model_input, stop)
+                return await self.policy(model_input, stop, max_tokens=max_tokens)
+        except TimeoutError as exc:
+            raise DiscardGroupSignal("model_sampling_timeout") from exc
+
+
 class EltEnv(Env):
     """One original agent session; every model request is a sampled RL step."""
 
@@ -93,6 +112,7 @@ class EltEnv(Env):
         self.pending = None
         self.turns = 0
         self.format_retries = 0
+        self.truncation_retries = 0
         self.retrying_format = False
 
     @property
@@ -124,14 +144,14 @@ class EltEnv(Env):
         self.turns += 1
         stop_reason = (extra or {}).get("stop_reason")
         if stop_reason == "length":
-            return await self._grade_workspace(budget=True, truncated=True)
+            return await self._handle_format_error(truncated=True)
 
         message, termination = self.renderer.parse_response(action)
         with logtree.scope_header("Policy Response"):
             logtree.log_formatter(ConversationFormatter(messages=[message]))
         if message.get("unparsed_tool_calls") or not termination.is_clean:
             if stop_reason is None and len(action) >= self.agent.max_tokens:
-                return await self._grade_workspace(budget=True, truncated=True)
+                return await self._handle_format_error(truncated=True)
             return await self._handle_format_error()
         try:
             reply = completion(
@@ -164,28 +184,35 @@ class EltEnv(Env):
         except AgentFault as error:
             raise DiscardGroupSignal(str(error)) from error
 
-    async def _handle_format_error(self) -> StepResult:
+    async def _handle_format_error(self, *, truncated: bool = False) -> StepResult:
         if self.pending.reply.done():
             raise DiscardGroupSignal("provider_connection_lost")
         budget = self.turns >= self.agent.max_turns
         if not self.retrying_format and not budget:
             request = self.pending.request
-            correction = {
-                "role": "user",
-                "content": "Your previous response could not be parsed. No tool call ran. "
-                           "Send the next tool call with complete, valid JSON, including every closing brace.",
-            }
+            if truncated:
+                feedback = ("Your previous reply hit the output limit. No tool call ran. "
+                            "Split long edits into smaller steps and send only the first complete action.")
+            else:
+                feedback = ("Your previous response could not be parsed. No tool call ran. "
+                            "Send the next tool call with complete, valid JSON, including every closing brace.")
+            correction = {"role": "user", "content": feedback}
             observation = replace(request, messages=[*request.messages, correction]).render(
                 self.renderer, max_input_tokens=self.agent.context_length - self.agent.max_tokens,
             )
             if observation.length + self.agent.max_tokens <= self.agent.context_length:
                 self.pending.observation = observation
-                self.format_retries += 1
+                if truncated:
+                    self.truncation_retries += 1
+                    metrics = {"output_truncated": 1.0, "truncation_retry": 1.0}
+                else:
+                    self.format_retries += 1
+                    metrics = {"format_retry": 1.0}
                 self.retrying_format = True
                 return StepResult(reward=0.0, episode_done=False, next_observation=observation,
-                                  next_stop_condition=self.stop_condition, metrics={"format_retry": 1.0})
+                                  next_stop_condition=self.stop_condition, metrics=metrics)
             budget = True
-        return await self._grade_workspace(budget=budget, format_error=True)
+        return await self._grade_workspace(budget=budget, format_error=not truncated, truncated=truncated)
 
     async def _grade_workspace(self, *, budget: bool, truncated: bool = False,
                                format_error: bool = False) -> StepResult:
@@ -197,12 +224,11 @@ class EltEnv(Env):
         }
         if self.format_retries:
             metrics["format_retries"] = float(self.format_retries)
+        if self.truncation_retries:
+            metrics["truncation_retries"] = float(self.truncation_retries)
         try:
             await self.session.stop_worker()
-            if self.agent.agent == "swe" and (status := self.session.swe_exit_status()):
-                metrics[f"solver_exit_status/{status}"] = 1.0
-            elif self.agent.agent in SHORTLIST_AGENTS and (status := self.session.shortlist_exit_status()):
-                metrics[f"solver_exit_status/{status}"] = 1.0
+            metrics.update(self.session.solver_metrics())
             try:
                 files = self.session.artifact()
             except SubmissionViolation:
@@ -288,7 +314,8 @@ class RetryWholeGroup(RolloutStrategy):
 
             async def rollout(env):
                 try:
-                    return await do_single_rollout(policy, env)
+                    sampler = SessionPolicy(policy, env.session) if isinstance(env, EltEnv) else policy
+                    return await do_single_rollout(sampler, env)
                 finally:
                     if hasattr(env, "close"):
                         cleanup = asyncio.create_task(env.close())

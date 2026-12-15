@@ -113,7 +113,7 @@ def preflight(config: AgentConfig, tasks=(), *, docker: bool = True):
         f"importlib.import_module({name!r})" for name in MODULES[config.agent]
     )
     if config.agent == "codex":
-        code += "; from agents import Agent, Runner, ShellTool, ApplyPatchTool"
+        code += "; from agents import Agent, Runner, ShellTool, ApplyPatchTool, StopAtTools, Usage, function_tool"
     if config.agent == "claude":
         code += "; from claude_agent_sdk import ClaudeAgentOptions; ClaudeAgentOptions(tools=['Bash'])"
     checked = subprocess.run(
@@ -316,13 +316,21 @@ def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: b
         protected_roots = {Path(path).parts[0] for path in baseline} | {
             "elt", "schemas", "documentation", "logs",
         }
-        scratch_suffixes = {".sql", ".log", ".py", ".sh"} if swe or sdk_agent else {".sql"}
+        # Only new, uncollected diagnostics may be ignored. Baseline files,
+        # including any supplied CSVs or scripts, still require an exact match.
+        scratch_suffixes = {".sql", ".log", ".py", ".sh", ".csv", ".txt"} if swe or sdk_agent else {".sql"}
         allowed.update(
             path for path in added
             if len(Path(path).parts) == 1 and (
                 Path(path).suffix in scratch_suffixes or ((swe or sdk_agent) and path == ".terraform.lock.hcl")
             )
         )
+        if swe or sdk_agent:
+            allowed.update(
+                path for path in added
+                if Path(path).parts[0] not in protected_roots
+                and re.fullmatch(r"(?:(?:work|scripts)/[^/]+\.(?:sh|py)|__pycache__/[^/]+\.pyc)", path)
+            )
         projects = [
             Path(path).parent for path in sorted(added)
             if len(Path(path).parts) == 2 and Path(path).name == "dbt_project.yml"
@@ -437,8 +445,11 @@ class AgentSession:
         )
         self.done = asyncio.create_task(self.process.wait())
 
+    def remaining_seconds(self) -> float:
+        return self.config.timeout_s - (time.monotonic() - self.started)
+
     async def next_request(self):
-        remaining = self.config.timeout_s - (time.monotonic() - self.started)
+        remaining = self.remaining_seconds()
         if remaining <= 0:
             raise AgentFault("agent_wall_timeout")
         pending = asyncio.create_task(self.bridge.pending.get())
@@ -468,14 +479,17 @@ class AgentSession:
                 pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
 
-    def _worker_status(self, field: str) -> str | None:
+    def _worker_result(self) -> dict:
         if self.root is None:
-            return None
+            return {}
         try:
             data = json.loads((self.root / "result.json").read_text())
         except (OSError, ValueError):
-            return None
-        value = data.get(field) if isinstance(data, dict) else None
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _worker_status(self, field: str) -> str | None:
+        value = self._worker_result().get(field)
         return value if isinstance(value, str) else None
 
     def _swe_status(self, field: str) -> str | None:
@@ -487,12 +501,27 @@ class AgentSession:
             return status
         return None
 
-    def shortlist_exit_status(self) -> str | None:
-        if self.config.agent in SHORTLIST_AGENTS:
-            status = self._worker_status("exit_status")
-            if status and re.fullmatch(r"[A-Za-z_]{1,40}", status):
-                return status
-        return None
+    def solver_metrics(self) -> dict[str, float]:
+        if self.config.agent == "swe":
+            status = self.swe_exit_status()
+            return {f"solver_exit_status/{status}": 1.0} if status else {}
+        explicit = self.config.agent in {"openhands", "codex", "codex-cli"}
+        if not explicit and self.config.agent not in SHORTLIST_AGENTS:
+            return {}
+        result = self._worker_result()
+        if explicit:
+            # At a hard budget stop there may be no final worker receipt.
+            submitted = result.get("finished") is True and result.get("exit_status") == "submitted"
+            status = "submitted" if submitted else "incomplete"
+            metrics = {f"solver_exit_status/{status}": 1.0}
+            count = result.get("continuations")
+            if type(count) is int and 0 <= count <= self.config.max_turns:
+                metrics["submission_continuations"] = float(count)
+            return metrics
+        status = result.get("exit_status")
+        if isinstance(status, str) and re.fullmatch(r"[A-Za-z_]{1,40}", status):
+            return {f"solver_exit_status/{status}": 1.0}
+        return {}
 
     def artifact(self):
         return submission_artifact(

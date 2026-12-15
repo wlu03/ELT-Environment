@@ -11,6 +11,9 @@ Uses one Docker container per task, copies the selected destination's input
 bundle into the mount point, and resets that warehouse namespace before each
 run. The host connects to the OpenHands agent server in the task container.
 The terminal, file editor, grep, and glob tools work in its `/workspace`.
+Only a successful `finish` tool invocation counts as submission. A plain
+message triggers a bounded follow-up in the same conversation. See
+[submission and recovery](../../docs/harness-tax.md#submission-and-recovery).
 
 ## Setup
 

@@ -638,6 +638,27 @@ class DuckDBTargetTests(unittest.TestCase):
             with self.assertRaisesRegex(SubmissionViolation, "public symlink"):
                 submission_artifact(root, baseline, swe=True, duckdb=True)
 
+    def test_diagnostic_files_never_reach_replay_or_exempt_provided_files(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "elt").mkdir()
+            (root / "elt/main.tf").write_text("terraform {}")
+            (root / "provided.csv").write_text("id\n1\n")
+            baseline = public_snapshot(root)
+            for path in ("result.csv", "notes.txt", "work/trigger.py", "scripts/monitor.sh",
+                         "__pycache__/monitor.cpython-312.pyc"):
+                (root / path).parent.mkdir(exist_ok=True)
+                (root / path).write_text("diagnostic")
+            options = {"duckdb": True, "swe": False, "sdk_agent": True}
+            self.assertEqual(submission_artifact(root, baseline, **options), {"elt/main.tf": "terraform {}"})
+            (root / "work/hidden.sql").write_text("select 1")
+            with self.assertRaises(SubmissionViolation):
+                submission_artifact(root, baseline, **options)
+            (root / "work/hidden.sql").unlink()
+            (root / "provided.csv").write_text("changed")
+            with self.assertRaises(SubmissionViolation):
+                submission_artifact(root, baseline, **options)
+
     def test_provided_root_sql_stays_protected(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

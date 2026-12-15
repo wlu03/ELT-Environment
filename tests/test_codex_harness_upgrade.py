@@ -9,6 +9,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -35,6 +36,7 @@ try:
         ShellCommandRequest,
     )
     from agents.tool import ShellActionRequest
+    from agents.tool_context import ToolContext
     from openai import AsyncOpenAI
     import yaml  # noqa: F401 - runner dependency needed by the SDK subprocess
 except ImportError as error:
@@ -74,6 +76,54 @@ class IsolatedSDKTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_SDK, "OpenAI Agents SDK is not installed in this interpreter")
 class CodexShellTests(unittest.IsolatedAsyncioTestCase):
+    async def test_submission_requires_real_tool_execution_and_preserves_history(self):
+        recorder = codex.TrajectoryRecorder()
+        agent = codex.build_agent("fixture", "test", "fixture-model", "fixture", recorder)
+        submit = next(tool for tool in agent.tools if tool.name == "submit")
+        self.assertEqual(agent.tool_use_behavior["stop_at_tool_names"], ["submit"])
+        history = [{"role": "user", "content": "Build"}, {"role": "assistant", "content": "RESULT: SUCCESS"}]
+
+        async def events():
+            if recorder.submission.continuations:
+                args = '{"message":"Verified"}'
+                ctx = ToolContext(context=None, tool_name="submit", tool_call_id="end", tool_arguments=args)
+                await submit.on_invoke_tool(ctx, args)
+            else:
+                yield SimpleNamespace(type="run_item_stream_event", item=SimpleNamespace(
+                    type="message_output_item", raw_item={"content": "RESULT: SUCCESS"},
+                ))
+
+        def run(*args, **kwargs):
+            return SimpleNamespace(stream_events=events, raw_responses=[1],
+                                   context_wrapper=SimpleNamespace(usage=codex.Usage(requests=1, input_tokens=7)),
+                                   to_input_list=lambda: history)
+
+        with patch.object(codex.Runner, "run_streamed", side_effect=run) as runner:
+            await codex.run_until_submitted(agent, recorder, "Build", 4)
+        self.assertEqual([c.kwargs["max_turns"] for c in runner.call_args_list], [4, 3])
+        self.assertEqual(runner.call_args.kwargs["input"][:-1], history)
+        self.assertEqual(recorder.usage["input_tokens"], 14)
+        self.assertEqual(recorder.final_text, "Verified")
+        self.assertTrue(recorder.submission.result(error=False)["finished"])
+
+    async def test_text_only_and_invalid_submit_are_incomplete(self):
+        recorder = codex.TrajectoryRecorder()
+        agent = codex.build_agent("fixture", "test", "fixture-model", "fixture", recorder)
+        submit = next(tool for tool in agent.tools if tool.name == "submit")
+        ctx = ToolContext(context=None, tool_name="submit", tool_call_id="end", tool_arguments="{}")
+        await submit.on_invoke_tool(ctx, "{}")
+
+        async def events():
+            yield SimpleNamespace(type="run_item_stream_event", item=SimpleNamespace(
+                type="message_output_item", raw_item={"content": "Applying now."},
+            ))
+
+        result = SimpleNamespace(stream_events=events, raw_responses=[1], to_input_list=list)
+        with patch.object(codex.Runner, "run_streamed", return_value=result) as runner:
+            await codex.run_until_submitted(agent, recorder, "Build", 10)
+        self.assertEqual(runner.call_count, 4)
+        self.assertEqual(recorder.submission.result(error=False)["exit_status"], "incomplete")
+
     async def test_bounded_capture_drains_both_pipes_and_keeps_diagnostic_tail(self):
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-c",
