@@ -618,6 +618,51 @@ class DuckDBTargetTests(unittest.TestCase):
             with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
                 submission_artifact(root, baseline, swe=False, duckdb=True, sdk_agent=True)
 
+    def test_spider_duckdb_csv_exports_are_excluded_from_replay(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "elt").mkdir()
+            (root / "elt/main.tf").write_text("terraform {}\n")
+            baseline = public_snapshot(root)
+            (root / "elt/dbt_project.yml").write_text("name: trains\n")
+            (root / "elt/trains.sql").write_text("select 1 as id\n")
+            (root / "trains.csv").write_text("id\n999\n")
+            (root / "preview.csv").write_text("id\n0\n")
+
+            def collect(agent, destination):
+                session = AgentSession(SimpleNamespace(destination=destination), None, AgentConfig(agent=agent))
+                session.workspace, session.snapshot = root, baseline
+                return session.artifact()
+
+            self.assertEqual(collect("spider", "duckdb"), {
+                "elt/main.tf": "terraform {}\n",
+                "elt/dbt_project.yml": "name: trains\n",
+                "elt/trains.sql": "select 1 as id\n",
+            })
+            for agent, destination in (("minimax-code", "duckdb"), ("swe", "duckdb"), ("spider", "snowflake")):
+                with self.subTest(agent=agent, destination=destination), self.assertRaises(SubmissionViolation):
+                    collect(agent, destination)
+
+    def test_spider_csv_exception_keeps_public_inputs_protected(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            supplied = root / "provided.csv"
+            supplied.write_text("id\n1\n")
+            (root / "schemas").mkdir()
+            session = AgentSession(SimpleNamespace(destination="duckdb"), None, AgentConfig(agent="spider"))
+            session.workspace, session.snapshot = root, public_snapshot(root)
+            (root / "result.csv").write_text("id\n2\n")
+            for extra in ("notes.txt", "schemas/preview.csv", "provided.csv"):
+                path = root / extra
+                path.write_text("changed\n")
+                with self.subTest(extra=extra), self.assertRaisesRegex(SubmissionViolation, "public input changed"):
+                    session.artifact()
+                path.unlink()
+            supplied.write_text("id\n1\n")
+            (root / "link.csv").symlink_to(supplied)
+            with self.assertRaisesRegex(SubmissionViolation, "public symlink"):
+                session.artifact()
+
     def test_sibling_dbt_project_is_staged_under_elt(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / "workspace"

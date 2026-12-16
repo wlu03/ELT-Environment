@@ -302,7 +302,8 @@ def is_dbt_scaffold(root: Path, files: set[str]) -> bool:
     return True
 
 
-def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool, sdk_agent=False):
+def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool,
+                        sdk_agent=False, spider: bool = False):
     snapshot = public_snapshot(workspace)
     added = snapshot.keys() - baseline.keys()
     allowed = set()
@@ -317,6 +318,9 @@ def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: b
             "elt", "schemas", "documentation", "logs",
         }
         scratch_suffixes = {".sql", ".log", ".py", ".sh"} if swe or sdk_agent else {".sql"}
+        if spider:
+            # Spider exports table previews. Only new root files qualify and none enter replay.
+            scratch_suffixes.add(".csv")
         allowed.update(
             path for path in added
             if len(Path(path).parts) == 1 and (
@@ -499,6 +503,7 @@ class AgentSession:
             self.workspace, self.snapshot,
             swe=self.config.agent == "swe", duckdb=self.task.destination == "duckdb",
             sdk_agent=self.config.agent in DUCKDB_ARTIFACT_AGENTS,
+            spider=self.config.agent == "spider",
         )
 
     def duckdb_replay_receipt(self) -> dict:
