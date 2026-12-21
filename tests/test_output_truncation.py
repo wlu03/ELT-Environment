@@ -164,6 +164,19 @@ class OutputTruncationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.metrics["format_error"], 1.0)
         self.renderer.build_generation_prompt.assert_not_called()
 
+    async def test_pilot_submission_saved_and_graded_unchanged(self):
+        import os
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as d, patch.dict(os.environ, {"ELT_PILOT_TRACE":d}):
+            with patch("elt_environment.env.run_grader", new_callable=AsyncMock) as grader:
+                grader.return_value = ValidReward(0.5)
+                result = await self.env._grade_workspace(budget=False)
+            self.assertEqual(result.reward, 0.5)
+            grader.assert_awaited_once()
+            self.assertEqual(json.loads((Path(d)/"submission/files.json").read_text()),
+                             self.session.artifact.return_value)
+
     async def test_reported_swe_exit_preserves_replay_score(self):
         self.env.agent = AgentConfig(agent="swe")
         self.session.solver_metrics.return_value = {"solver_exit_status/submitted (exit_format)": 1.0}

@@ -28,7 +28,7 @@ from uuid import uuid4
 import yaml
 
 ENVIRONMENT = Path(__file__).resolve().parents[1]
-TASKGEN = ENVIRONMENT.parent / "ELT-taskgen"
+TASKGEN = Path(os.getenv("ELT_PILOT_TASKGEN", ENVIRONMENT.parent / "ELT-taskgen"))
 sys.path.insert(0, str(TASKGEN / "tools/elt_bench"))
 sys.path.insert(0, str(ENVIRONMENT / "src"))
 
@@ -287,7 +287,7 @@ def register_duckdb(api, workspace, *, image_tag="0.6.0-state-alias"):
 def verify_airbyte_gateway(server, scoped, workspace):
     credentials = b64encode(f"{scoped.username}:{scoped.password}".encode()).decode()
     request = Request(
-        f"http://127.0.0.1:{server.server_port}{PREFIX}workspaces/{workspace}",
+        f"http://{server.server_address[0]}:{server.server_port}{PREFIX}workspaces/{workspace}",
         headers={"Authorization": f"Basic {credentials}"},
     )
     try:

@@ -58,6 +58,7 @@ def run_pi(config: dict) -> dict:
                         "contextWindow": config["context_length"], "maxTokens": config["max_tokens"]}],
         }}})
         write_json(root / "settings.json", {"compaction": {
+            "enabled": False,
             "reserveTokens": min(config["max_tokens"] + 6144, config["context_length"] // 2),
         }})
         status = pi_exit_status([
@@ -111,7 +112,7 @@ def run_opencode(config: dict) -> None:
                                          "output": config["max_tokens"]}}},
         }},
         "agents": {"build": {"steps": config["max_turns"] + 1}},
-        "compaction": {"background": False},
+        "compaction": {"background": False, "auto": False},
         "permissions": [{"action": "*", "resource": "*", "effect": "deny"}] + [
             {"action": name, "resource": "*", "effect": "allow"} for name in OPENCODE_TOOLS
         ],
@@ -199,11 +200,15 @@ def codex_session(config: dict) -> dict:
 def run_codex(config: dict) -> dict:
     cfg = Path("/root/.codex/config.toml")
     cfg.parent.mkdir(parents=True, exist_ok=True)
-    input_limit = config["context_length"] - config["max_tokens"]
+    # Codex 0.175.0 clamps a total-scope threshold to 90% of the window.
+    # Body scope honors the configured limit. The independent hard window can
+    # still trigger a summary request. The bridge rejects it before sampling.
     cfg.write_text(f"""model = {json.dumps(MODEL)}
 model_provider = "elt"
 model_context_window = {config['context_length']}
-model_auto_compact_token_limit = {max(1, int(input_limit * 0.85))}
+model_auto_compact_token_limit = 9223372036854775807
+model_auto_compact_token_limit_scope = "body_after_prefix"
+model_post_turn_compact_threshold_percent = 0
 approval_policy = "never"
 web_search = "disabled"
 
@@ -246,6 +251,7 @@ def run_deep_agents(config: dict) -> None:
     )
     register_harness_profile(f"openai:{MODEL}", HarnessProfile(
         general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+        excluded_middleware=frozenset({"SummarizationMiddleware"}),
     ))
     shell_env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "TF_CLI_CONFIG_FILE",
                                                  "CHECKPOINT_DISABLE") if key in os.environ}

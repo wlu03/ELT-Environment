@@ -120,7 +120,12 @@ class PromptAgent:
             if response not in ("context_length_exceeded", "rate_limit_exceeded",
                                 "max_tokens", "unknown_error"):
                 raise RuntimeError(f"Failed to call LLM, response: {response}")
-            self.history_messages = self.history_messages[:1] + self.history_messages[3:]
+            if not os.environ.get("ELT_PILOT_TRACE"):
+                self.history_messages = self.history_messages[:1] + self.history_messages[3:]
+                continue
+            if response == "context_length_exceeded":
+                raise RuntimeError(response)
+            # Retry transient errors with the same history.
         else:
             raise RuntimeError(f"Failed to call LLM after {MAX_PROVIDER_ATTEMPTS} attempts")
 
@@ -217,7 +222,8 @@ class PromptAgent:
             logger.info("Step %d: %s; total cost: %.2f", step_idx, action, total_cost)
             if action is None:
                 parse_failures += 1
-                if parse_failures >= MAX_CONSECUTIVE_PARSE_FAILURES:
+                if (os.getenv("ELT_PILOT_EXPLICIT_FINISH") != "1"
+                        and parse_failures >= MAX_CONSECUTIVE_PARSE_FAILURES):
                     logger.info("Failed to parse action from response, stop.")
                     break
                 obs = "Failed to parse action from your response, make sure you provide a valid action."

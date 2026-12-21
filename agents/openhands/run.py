@@ -69,7 +69,6 @@ import openhands.tools.terminal  # noqa: F401
 import openhands.tools.grep  # noqa: F401
 import openhands.tools.glob  # noqa: F401
 
-from openhands.sdk.context.condenser import LLMSummarizingCondenser
 
 AGENTS_DIR = Path(__file__).resolve().parents[1]
 if str(AGENTS_DIR) not in sys.path:
@@ -116,8 +115,6 @@ NETWORK_NAME = "elt-docker_elt_network"
 CONTAINER_WORKDIR = "/workspace"
 AGENT_SERVER_PORT = 18000  # host port; 8000 is taken by airbyte-abctl-control-plane
 AGENT_SERVER_READY_TIMEOUT_SEC = 120  # cold start ~10s; padded for slower hosts
-HISTORY_EVENT_LIMIT = 48
-HISTORY_TOKEN_TARGET = 32_000
 TERMINAL_OBSERVATION_WAIT_SECONDS = 120
 
 SYSTEM_PROMPT_TEMPLATE = """You are a data engineer skilled in databases, SQL, and building ELT pipelines.
@@ -371,7 +368,6 @@ class TrajectoryRecorder:
 
 def build_agent(model: str, api_key: str, system_prompt: str) -> Agent:
     agent_llm = LLM(model=model, api_key=api_key, usage_id="agent")
-    condenser_llm = LLM(model=model, api_key=api_key, usage_id="condenser")
     return Agent(
         llm=agent_llm,
         include_default_tools=["FinishTool"],
@@ -385,12 +381,7 @@ def build_agent(model: str, api_key: str, system_prompt: str) -> Agent:
             Tool(name="glob"),
         ],
         system_prompt=system_prompt,
-        condenser=LLMSummarizingCondenser(
-            llm=condenser_llm,
-            max_size=HISTORY_EVENT_LIMIT,
-            max_tokens=HISTORY_TOKEN_TARGET,
-            keep_first=2,
-        ),
+        condenser=None,
     )
 
 
@@ -555,7 +546,7 @@ async def _run_task_body(
         recorder.final_text = f"ERROR: {e}"
     finally:
         # Pull cost/usage off the conversation stats. Cost lives on each
-        # per-usage_id Metrics (we register two: "agent" and "condenser");
+        # per-usage_id Metrics;
         # ConversationStats.get_combined_metrics() sums them.
         try:
             stats = conversation.conversation_stats

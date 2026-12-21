@@ -331,6 +331,10 @@ def run_spider(spec: dict, root: Path):
 def run_swe(spec: dict, root: Path):
     import yaml
 
+    if os.environ.get("ELT_PILOT_TRACE"):
+        # SWE calls this submodule directly. LiteLLM 1.114 does not load it on import.
+        import litellm.cost_calculator  # noqa: F401
+
     sys.path.insert(0, str(root / "SWE-agent"))
     upstream = load(root / "SWE-agent/run_elt.py")
     from common import prepare_destination
@@ -657,7 +661,7 @@ def configure_claude_duckdb(upstream, spec: dict) -> None:
             "--tmpfs", "/tmp:rw,exec,nosuid,size=512m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
             "-v", f"{workspace.resolve()}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
             "-w", "/workspace", "-e", "ANTHROPIC_API_KEY", "-e", "ANTHROPIC_BASE_URL",
-            "-e", "CLAUDE_CONFIG_DIR",
+            "-e", "CLAUDE_CONFIG_DIR", "-e", "DISABLE_AUTO_COMPACT=1", "-e", "DISABLE_COMPACT=1",
             *(arg for key, value in upstream.CONTAINER_ENV_FIXED.items() for arg in ("-e", f"{key}={value}")),
             "--entrypoint", "sleep", spec["image"], "infinity",
         ], env=env, capture_output=True, check=True, timeout=45)
@@ -697,6 +701,10 @@ def configure_openhands_duckdb(upstream, spec: dict) -> None:
 
 def main():
     spec = json.loads(Path(sys.argv[1]).read_text())
+    if os.getenv("ELT_PILOT_TRACE"):
+        import pilot_trace
+        pilot_trace.secrets.add(spec["token"])
+        pilot_trace.emit("trajectory",stage="worker",container=spec["container_name"])
     root = Path(spec["agents_root"])
     sys.path.insert(0, str(root))
     os.environ.update(

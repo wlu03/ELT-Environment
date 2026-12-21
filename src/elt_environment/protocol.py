@@ -14,6 +14,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from elt_environment import pilot_trace as trace
 from tinker_cookbook import renderers
 from tinker_cookbook.renderers.base import ToolCall
 
@@ -132,8 +133,15 @@ class Request:
                 renderer.create_conversation_prefix_with_tools(self.tools, "\n\n".join(system))
                 + messages
             )
+        trace.before(messages,max_input_tokens)
         observation = renderer.build_generation_prompt(messages)
+        if max_input_tokens is None:
+            return observation
+        original = observation.length
+        attempts = []
+        selected = messages
         if max_input_tokens is None or observation.length <= max_input_tokens:
+            trace.finish(messages,selected,max_input_tokens,original,original,attempts)
             return observation
 
         # First shorten older outputs. Shorten the newest batch only if necessary.
@@ -145,10 +153,13 @@ class Request:
                 continue
             previous = candidate
             compact = renderer.build_generation_prompt(candidate)
+            attempts.append(dict(older_chars=older,recent_chars=recent,tokens=compact.length))
             if compact.length <= max_input_tokens:
-                return compact
+                selected, observation = candidate, compact
+                break
             if compact.length < observation.length:
-                observation = compact
+                selected, observation = candidate, compact
+        trace.finish(messages,selected,max_input_tokens,original,observation.length,attempts)
         return observation
 
 

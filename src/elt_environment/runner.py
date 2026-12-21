@@ -34,6 +34,7 @@ from elt_environment.agent_worker import (
     SWE_STARTUP_FAILURES,
 )
 from elt_environment.bridge import Bridge
+from elt_environment import explicit_finish, pilot_trace as trace
 from elt_environment.duckdb_target import stage_duckdb_input, validate_duckdb_workspace
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,8 @@ def worker_environment() -> dict[str, str]:
         "DOCKER_HOST",
         "DOCKER_CONTEXT",
         "DOCKER_CONFIG",
+        "ELT_PILOT_TRACE",
+        "ELT_PILOT_EXPLICIT_FINISH",
     )
     return {name: os.environ[name] for name in names if name in os.environ}
 
@@ -358,8 +361,10 @@ class AgentSession:
     def __init__(self, task, renderer, config: AgentConfig):
         self.task, self.config = task, config
         self.bridge = Bridge(
-            renderer, bind_host=config.bridge_bind_host,
+            renderer, bind_host=(os.getenv("ELT_PILOT_BRIDGE", config.bridge_bind_host)
+                                 if config.agent in DUCKDB_RELAY_AGENTS else config.bridge_bind_host),
             max_input_tokens=config.context_length - config.max_tokens,
+            explicit_agent=config.agent if explicit_finish.enabled() else None,
         )
         self.process = None
         self.done = None
@@ -429,6 +434,13 @@ class AgentSession:
             "duckdb_storage": str(self.duckdb_storage) if self.duckdb_storage else None,
             "agents_root": str(Path(self.config.agents_root).resolve()),
         }
+        if trace.enabled():
+            trace.secrets.add(self.bridge.token)
+            if self.task.destination=="duckdb":
+                import yaml
+                task_config=yaml.safe_load((inputs/self.task.task_id/"config.yaml").read_text())
+                trace.secrets.add(task_config["Airbyte"]["config"]["password"])
+            trace.emit("trajectory",stage="created",container=self.container_name,model_relay=self.model_relay_name)
         spec_file = self.root / "worker.json"
         spec_file.write_text(json.dumps(spec))
         spec_file.chmod(0o600)
@@ -500,6 +512,19 @@ class AgentSession:
         if status and re.fullmatch(r"[a-z_]{1,40}|submitted \([a-z_]{1,40}\)", status):
             return status
         return None
+
+    def native_submitted(self) -> bool:
+        """Use the worker receipt, never assistant prose, to confirm native completion."""
+        result = self._worker_result()
+        agent = self.config.agent
+        if agent == "spider":
+            return result.get("finished") is True
+        if agent == "swe":
+            return self.swe_exit_status() == "submitted"
+        if agent == "mini-swe":
+            return result.get("finished") is True and result.get("exit_status") == "Submitted"
+        return (agent in {"codex", "codex-cli", "openhands"} and result.get("finished") is True
+                and result.get("exit_status") == "submitted")
 
     def solver_metrics(self) -> dict[str, float]:
         if self.config.agent == "swe":
@@ -604,6 +629,12 @@ class AgentSession:
             try:
                 if self.log:
                     self.log.close()
+                    if trace.enabled() and self.root:
+                        path=self.root/"worker.log"
+                        if path.is_file():
+                            with path.open(errors="replace") as source:
+                                for line in source:
+                                    trace.emit("worker",line=line.rstrip("\n"))
                     self.log = None
                 if self.root:
                     (self.root / "worker.json").unlink(missing_ok=True)

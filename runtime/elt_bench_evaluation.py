@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import fcntl
@@ -198,7 +199,7 @@ def register_sources(api, workspace, config, rest, *, large_load=False):
         response = api.request("POST", "../../v1/source_definitions/create_custom", {
             "workspaceId": workspace,
             "sourceDefinition": {
-                "name": "ELT-Bench File", "dockerRepository": "ghcr.io/wlu03/elt-taskgen-source-file",
+                "name": "ELT-Bench File", "dockerRepository": os.getenv("ELT_PILOT_FILE", "ghcr.io/wlu03/elt-taskgen-source-file"),
                 "dockerImageTag": "0.6.0-ca-temporal1",
                 "documentationUrl": "https://docs.airbyte.com/integrations/sources/file",
             },
@@ -273,7 +274,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                 airbyte_directory=bench_runtime.airbyte_directory,
                 development_receipt=development_receipt,
             )
-            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gateway))
+            server = ThreadingHTTPServer((os.getenv("ELT_PILOT_BRIDGE","127.0.0.1"), 0), make_handler(gateway))
             Thread(target=server.serve_forever, daemon=True).start()
             verify_airbyte_gateway(server, scoped, workspace)
             source.start()
@@ -303,7 +304,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                                port=port, runtime=runtime, label=label, local_root=bench_runtime.storage,
                                grader="elt_environment.elt_bench_grader", agent=agent,
                                agent_python=agent_python,
-                               agent_timeout_s=max(7200, sync_timeout + 900),
+                               agent_timeout_s=7200 if os.getenv("ELT_PILOT_TRACE") else max(7200, sync_timeout + 900),
                                grader_deadline_s=max(7200, 2 * sync_timeout + 1800))
             result = discard_gateway_failure(output, task.name, result, gateway)
             result["elt_bench_grader_version"] = ELT_BENCH_GRADER_VERSION
@@ -435,6 +436,8 @@ def main():
         ), timeout=100)
         bench_runtime.storage.mkdir(mode=0o711, exist_ok=True)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.getenv("ELT_PILOT_TRACE") and args.runtime_namespace:
+            bench_runtime.storage.chmod(0o711)
         failures = {}
         suite_lock_mode = fcntl.LOCK_SH if args.lane is not None else fcntl.LOCK_EX
         lane_lock_name = ".serial.lock" if args.lane is None else f".lane-{args.lane}.lock"
@@ -459,7 +462,7 @@ def main():
                         print(f"{task.name}: reusing saved score", flush=True)
                         continue
                 print(f"Starting {model} on ELT-Bench task {task.name}", flush=True)
-                for attempt in range(2 if not args.smoke else 1):
+                for attempt in range(2 if not args.smoke and not os.getenv("ELT_PILOT_TRACE") else 1):
                     try:
                         parallel = args.lane is not None or args.parallel_with_generated
                         with (nullcontext() if parallel else airbyte_lease("airbyte-attempt.lock")):

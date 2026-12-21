@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from elt_environment import explicit_finish, pilot_trace as trace
+import os
+import time
 import functools
 import logging
+import json
 import random
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -84,9 +88,24 @@ class SessionPolicy(TokenCompleter):
             raise DiscardGroupSignal("agent_wall_timeout")
         try:
             async with asyncio.timeout(remaining):
-                if max_tokens is None:
-                    return await self.policy(model_input, stop)
-                return await self.policy(model_input, stop, max_tokens=max_tokens)
+                started=time.monotonic()
+                if trace.enabled():
+                    trace.emit("trajectory",stage="sampling",stop=stop,actual_input=model_input.length,
+                               model=os.environ.get("ELT_PILOT_MODEL"),temperature=getattr(self.policy,"temperature",None),
+                               max_tokens=max_tokens or getattr(self.policy,"max_tokens",None))
+                try:
+                    if max_tokens is None:
+                        answer=await self.policy(model_input, stop)
+                    else:
+                        answer=await self.policy(model_input, stop, max_tokens=max_tokens)
+                except BaseException as exc:
+                    trace.emit("trajectory",stage="sampling_error",error=type(exc).__name__,
+                               status=getattr(exc,"status_code",None))
+                    raise
+                trace.emit("token_usage",input_tokens=model_input.length,output_tokens=len(answer.tokens),
+                           latency_s=time.monotonic()-started,cached_input_tokens=getattr(answer,"prompt_cache_hit_tokens",None),reasoning_tokens=None,
+                           sequence_id=getattr(answer,"sequence_id",None),finish_reason=answer.stop_reason)
+                return answer
         except TimeoutError as exc:
             raise DiscardGroupSignal("model_sampling_timeout") from exc
 
@@ -113,6 +132,9 @@ class EltEnv(Env):
         self.turns = 0
         self.format_retries = 0
         self.truncation_retries = 0
+        self.explicit_finish = explicit_finish.enabled()
+        self.planning_turns = 0
+        self.terminal_action = None
         self.retrying_format = False
 
     @property
@@ -126,6 +148,7 @@ class EltEnv(Env):
             if self.pending is None:
                 raise AgentFault("agent_finished_without_sampling")
             if self.pending.observation.length + self.agent.max_tokens > self.agent.context_length:
+                trace.emit("trajectory",status="context_length_exceeded")
                 raise AgentFault("initial_prompt_over_context")
             return self.pending.observation, self.stop_condition
         except AgentFault as error:
@@ -143,16 +166,31 @@ class EltEnv(Env):
     async def step(self, action: Action, *, extra: ActionExtra | None = None) -> StepResult:
         self.turns += 1
         stop_reason = (extra or {}).get("stop_reason")
+        if trace.enabled():
+            trace.emit("model_responses",stage="sampler",tokens=list(action),finish_reason=stop_reason)
         if stop_reason == "length":
+            trace.emit("reasoning",status="unavailable",cause="length")
             return await self._handle_format_error(truncated=True)
 
         message, termination = self.renderer.parse_response(action)
+        trace.response(message,stop_reason)
         with logtree.scope_header("Policy Response"):
             logtree.log_formatter(ConversationFormatter(messages=[message]))
         if message.get("unparsed_tool_calls") or not termination.is_clean:
             if stop_reason is None and len(action) >= self.agent.max_tokens:
                 return await self._handle_format_error(truncated=True)
             return await self._handle_format_error()
+        action_kind = "dispatch"
+        if self.explicit_finish:
+            visible = renderers.get_text_content(message)
+            calls = message.get("tool_calls") or []
+            action_kind = explicit_finish.decision(self.agent.agent, calls, visible)
+            if action_kind == "continue":
+                return await self._continue_planning(visible)
+            if action_kind == "invalid":
+                return await self._handle_format_error()
+            if action_kind == "submit":
+                return await self._submit("submit")
         try:
             reply = completion(
                 self.pending.request, message, self.pending.observation.length, len(action),
@@ -167,6 +205,10 @@ class EltEnv(Env):
         self.pending.reply.set_result(reply)
         try:
             self.pending = await self.session.next_request()
+            if action_kind == "cli_submit" and explicit_finish.cli_confirmed(reply, self.pending):
+                return await self._submit("/tmp/elt-submit")
+            if self.explicit_finish and self.pending is None and self.session.native_submitted():
+                return await self._submit("native")
             budget = self.turns >= self.agent.max_turns or (
                 self.pending is not None
                 and self.pending.observation.length + self.agent.max_tokens
@@ -180,9 +222,45 @@ class EltEnv(Env):
                     next_stop_condition=self.stop_condition,
                     metrics={},
                 )
+            if self.explicit_finish and self.pending is None and not budget:
+                trace.emit("trajectory", stage="unsubmitted_exit", status="harness_implementation_failure")
+            if budget:
+                trace.emit("trajectory",status="context_length_exceeded" if self.pending is not None
+                           and self.pending.observation.length+self.agent.max_tokens>self.agent.context_length
+                           else "max_turns_exceeded")
             return await self._grade_workspace(budget=budget)
         except AgentFault as error:
             raise DiscardGroupSignal(str(error)) from error
+
+    async def _submit(self, action: str) -> StepResult:
+        self.terminal_action = action
+        trace.emit("trajectory", stage="explicit_submission", agent=self.agent.agent, action=action,
+                   sampled_turn=self.turns)
+        return await self._grade_workspace(budget=False)
+
+    async def _continue_planning(self, visible: str) -> StepResult:
+        """Hold the provider call open. No fake tool result or private reasoning enters the prompt."""
+        self.planning_turns += 1
+        self.retrying_format = False
+        trace.emit("trajectory", stage="planning_turn", visible_chars=len(visible),
+                   sampled_turn=self.turns, action_executed=False)
+        if self.turns >= self.agent.max_turns:
+            trace.emit("trajectory", status="max_turns_exceeded")
+            return await self._grade_workspace(budget=True)
+        if self.pending.reply.done():
+            raise DiscardGroupSignal("provider_connection_lost")
+        request = explicit_finish.continuation(self.pending.request, visible)
+        trace.begin({"messages": request.messages, "tools": request.tools,
+                     "source": "in-process continuation"}, "reasoning_continuation", False, None)
+        limit = self.agent.context_length - self.agent.max_tokens
+        observation = request.render(self.renderer, max_input_tokens=limit)
+        if observation.length > limit:
+            trace.emit("trajectory", status="context_length_exceeded")
+            return await self._grade_workspace(budget=True)
+        self.pending.request = request
+        self.pending.observation = observation
+        return StepResult(reward=0.0, episode_done=False, next_observation=observation,
+                          next_stop_condition=self.stop_condition, metrics={"planning_turn": 1.0})
 
     async def _handle_format_error(self, *, truncated: bool = False) -> StepResult:
         if self.pending.reply.done():
@@ -197,6 +275,7 @@ class EltEnv(Env):
                 feedback = ("Your previous response could not be parsed. No tool call ran. "
                             "Send the next tool call with complete, valid JSON, including every closing brace.")
             correction = {"role": "user", "content": feedback}
+            trace.begin({"correction":correction},"format_retry",False,None)
             observation = replace(request, messages=[*request.messages, correction]).render(
                 self.renderer, max_input_tokens=self.agent.context_length - self.agent.max_tokens,
             )
@@ -211,6 +290,7 @@ class EltEnv(Env):
                 self.retrying_format = True
                 return StepResult(reward=0.0, episode_done=False, next_observation=observation,
                                   next_stop_condition=self.stop_condition, metrics=metrics)
+            trace.emit("trajectory",status="context_length_exceeded")
             budget = True
         return await self._grade_workspace(budget=budget, format_error=not truncated, truncated=truncated)
 
@@ -229,8 +309,18 @@ class EltEnv(Env):
         try:
             await self.session.stop_worker()
             metrics.update(self.session.solver_metrics())
+            if self.explicit_finish:
+                metrics["planning_turns"] = float(self.planning_turns)
+                metrics["explicit_submission"] = float(self.terminal_action is not None)
+                if self.terminal_action and self.terminal_action != "native":
+                    metrics.pop("solver_exit_status/incomplete", None)
+                    metrics["solver_exit_status/submitted"] = 1.0
             try:
                 files = self.session.artifact()
+                if trace.enabled():
+                    out=Path(os.environ["ELT_PILOT_TRACE"])/"submission"
+                    out.mkdir(exist_ok=True)
+                    (out/"files.json").write_text(json.dumps(trace.redact(dict(files))))
             except SubmissionViolation:
                 return self._final(0.0, {**metrics, "policy_violation": 1.0})
             grader_args = (self.task, files, self.grader, self.grader_concurrency)
