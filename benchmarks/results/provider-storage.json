@@ -1,0 +1,43 @@
+{
+  "benchmark": "provider_storage",
+  "platform": "macOS APFS",
+  "sha256": "73d97eb279c428a1df2b72f4ae34ab842a7eafe58b5748894d3373fa0ce7be77",
+  "historical_read_only": {
+    "mode": "audit",
+    "files": 837,
+    "unique_contents": 1,
+    "logical_bytes": 36642353400,
+    "private_bytes_before": 36645654528,
+    "duplicate_files": 836,
+    "estimated_reclaimable_bytes": 36601872384,
+    "replaced": 0,
+    "skipped": {}
+  },
+  "replica": {
+    "before": {
+      "mode": "audit",
+      "files": 4,
+      "unique_contents": 1,
+      "logical_bytes": 175112800,
+      "private_bytes_before": 175128576,
+      "duplicate_files": 3,
+      "estimated_reclaimable_bytes": 131346432,
+      "replaced": 0,
+      "skipped": {}
+    },
+    "after": {
+      "mode": "audit",
+      "files": 4,
+      "unique_contents": 1,
+      "logical_bytes": 175112800,
+      "private_bytes_before": 0,
+      "duplicate_files": 0,
+      "estimated_reclaimable_bytes": 0,
+      "replaced": 0,
+      "skipped": {}
+    },
+    "apply_wall_s": 0.5197083749808371,
+    "metadata_equal": true,
+    "write_isolated": true
+  }
+}

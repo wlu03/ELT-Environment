@@ -1,9 +1,8 @@
 # OpenHands Agent for ELT-Bench
 
-> **Runtime status:** the commands below expose implemented destination paths;
-> they require real destination provisioning and do not by themselves prove a
-> certified Airbyte/warehouse/dbt matrix. See
-> [`../../docs/RUNTIME_STATUS.md`](../../docs/RUNTIME_STATUS.md).
+> **Cloud setup** requires the [matching input release](../README.md#cloud-runners)
+> and a provisioned warehouse. The scripted DuckDB checks do not certify
+> a live warehouse deployment.
 
 Drives an OpenHands agent against ELT-Bench tasks using the
 [`openhands-sdk`](https://pypi.org/project/openhands-sdk/) Python SDK.
@@ -40,38 +39,48 @@ For standalone provider runs, set `LLM_API_KEY`, `ANTHROPIC_API_KEY`, or
 above to launch `agents/openhands/run.py`.
 
 Before first run, make sure the ELT-Bench setup is complete (Docker network
-`elt-docker_elt_network`, image `elt-swe`, Airbyte, and generated destination
+`elt-docker_elt_network`, image `elt-swe-openhands:1.66.0`, Airbyte, and generated destination
 inputs). See the top-level `../../README.md`.
 
 ## Run
 
+First add `--dry-run` to check a matching installation. A live run resets
+the selected schema and can incur costs.
+
 ```bash
 source .state/openhands-1.66.0/bin/activate
 
-# Snowflake
-python agents/openhands/run.py --destination snowflake --model anthropic/claude-opus-4-7
+# Snowflake, one task
+python agents/openhands/run.py --destination snowflake --only books \
+  --test_path ../ELT-Bench/inputs --elt_bench ../ELT-Bench/elt-bench/snowflake
 
 # Databricks, one task
-python agents/openhands/run.py --destination databricks --only books
+python agents/openhands/run.py --destination databricks --only books \
+  --test_path ../ELT-Bench/inputs_databricks --elt_bench ../ELT-Bench/elt-bench/databricks
 
-# Redshift, rerun an existing result
-python agents/openhands/run.py --destination redshift --only books --overwrite
+# Redshift, one task
+python agents/openhands/run.py --destination redshift --only books \
+  --test_path ../ELT-Bench/inputs_redshift --elt_bench ../ELT-Bench/elt-bench/redshift
 ```
 
 The `--model` flag takes a LiteLLM-style `provider/model` string
 (e.g. `anthropic/claude-opus-4-7`, `openai/gpt-4o`).
 
-OpenHands compacts rolling history after 48 events or an estimated 32,000 input
+The no-summary pilot sets `ELT_PILOT_TRACE` to the trace directory. In that
+mode the client and remote agent run with the condenser disabled.
+
+Outside the pilot, OpenHands compacts history after 48 events or an estimated 32,000 input
 tokens. The SDK keeps the original instructions and recent complete tool rounds
 during ordinary compaction. Generating a summary uses a model call. Each
 terminal observation waits up to two minutes without killing the command. Poll
 with an empty terminal command if it reports that the process is still running.
 
 Results go to
-`../output/openhands-<model>-<suffix>-<destination>/<db>/openhands/result.json`
-(with `stats.json` alongside), and logs go to `../logs/openhands/`.
+`agents/output/openhands-<model>-<suffix>-<destination>/<db>/openhands/result.json`
+(with `stats.json` alongside), and logs go to `agents/logs/openhands/`.
 
 ## Evaluation
 
-Use the top-level evaluation scripts and select the same destination as the
-agent run. See `../../README.md` for the current evaluation command.
+Use the [DuckDB launchers](../../docs/AGENT_STARTUP.md) for private replay.
+For standalone cloud runs, see the [ELT-Bench evaluation instructions](https://github.com/wlu03/ELT-Bench/blob/55dcefcca9e51173c7871aca84c54b09f0137091/README.md)
+and select the destination used by the agent.

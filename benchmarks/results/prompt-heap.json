@@ -1,0 +1,28 @@
+{
+  "benchmark": "prompt_rendering",
+  "histories": 5,
+  "prompts": 297,
+  "tokens": 12164103,
+  "sha256": "74b03ee6e27e6d0e9eeb94ff5f1e6cef125d3d41a426a14cf93cf5fa7394c1f4",
+  "model": "Qwen/Qwen3.8-27B",
+  "metrics": {
+    "retained_python_bytes": {
+      "before": 199477488,
+      "after": 8261671,
+      "factor": 24.14493242347704,
+      "reduction_pct": 95.85834417565955
+    }
+  },
+  "runs": {
+    "original": [
+      {
+        "retained_python_bytes": 199477488
+      }
+    ],
+    "cached": [
+      {
+        "retained_python_bytes": 8261671
+      }
+    ]
+  }
+}

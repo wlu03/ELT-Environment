@@ -1,0 +1,20 @@
+{
+  "runs": 3,
+  "benchmark": "mongo_cache",
+  "collections": 2,
+  "sha256": "d6f43f2dfc543e01f7284fccf6cb9ea4328a65c19d4259800fb976984da889a5",
+  "staged_bytes": 180650874,
+  "cache_bytes": 180651438,
+  "direct": {
+    "wall_s": 13.938968542031944,
+    "cpu_s": 13.701172
+  },
+  "cold": {
+    "wall_s": 14.595179209136404,
+    "cpu_s": 14.415960000000009
+  },
+  "warm": {
+    "wall_s": 0.6136391259497032,
+    "cpu_s": 0.6124140000000011
+  }
+}

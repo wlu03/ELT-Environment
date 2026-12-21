@@ -1,0 +1,19 @@
+{
+  "benchmark": "retained_seed",
+  "tasks": 100,
+  "import_streams": {
+    "postgres": 215,
+    "mongodb": 163,
+    "s3": 129
+  },
+  "import_bytes": {
+    "postgres": 13163958089,
+    "mongodb": 1306673721,
+    "s3": 311371294
+  },
+  "peak_single_task_bytes": 2559296035,
+  "staged_bytes": 14993287254,
+  "retained_bytes": 211065091,
+  "reduction_pct": 98.59226941080789,
+  "retained_sha256": "d42b6230da08107f7ab4722d3870868d79f153599fe4743be5864bb4766d873a"
+}

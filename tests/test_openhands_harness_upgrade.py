@@ -31,6 +31,14 @@ class OpenHandsHarnessTests(unittest.TestCase):
     def setUp(self):
         self.agent = self.runner.build_agent("openai/gpt-4.1", "offline-fixture-key", "ELT system")
 
+    def test_traced_pilot_stays_uncondensed_after_remote_serialization(self):
+        from openhands.sdk import Agent
+
+        with patch.dict(os.environ, {"ELT_PILOT_TRACE": "fixture"}):
+            agent = self.runner.build_agent("openai/gpt-4.1", "offline-fixture-key", "ELT system")
+        self.assertIsNone(agent.condenser)
+        self.assertIsNone(Agent.model_validate_json(agent.model_dump_json()).condenser)
+
     def test_remote_serialization_preserves_history_and_terminal_settings(self):
         from openhands.sdk import Agent
 

@@ -1,0 +1,83 @@
+{
+  "benchmark": "rest",
+  "cases": 193,
+  "verified_sha256": "e85eb616182b8d7a9d8a7cea2f930da8a9f687e93ff8b7e84e2922a82c12d98d",
+  "rows": 8798969,
+  "requests": 1048,
+  "decoded_bytes": 1121383756,
+  "metrics": {
+    "stage_wall_s": {
+      "before": 39.022080456721596,
+      "after": 1.3833874984411523,
+      "factor": 28.207628376498263,
+      "reduction_pct": 96.45485970442957
+    },
+    "stage_cpu_s": {
+      "before": 37.632913,
+      "after": 1.083382,
+      "factor": 34.73651306741297,
+      "reduction_pct": 97.12118485220637
+    },
+    "stage_peak_rss_bytes": {
+      "before": 1136754688,
+      "after": 132874240,
+      "factor": 8.555117139334156,
+      "reduction_pct": 88.31108933152692
+    },
+    "staged_bytes": {
+      "before": 1213451135,
+      "after": 178362973,
+      "factor": 6.803268159249622,
+      "reduction_pct": 85.30118207026112
+    },
+    "replay_wall_s": {
+      "before": 679.1282004585955,
+      "after": 1.6558546661399305,
+      "factor": 410.13756481524734,
+      "reduction_pct": 99.7561793686344
+    },
+    "replay_cpu_s": {
+      "before": 649.777064,
+      "after": 1.001846,
+      "factor": 648.5797857155691,
+      "reduction_pct": 99.8458169646936
+    },
+    "replay_peak_rss_bytes": {
+      "before": 1539883008,
+      "after": 71106560,
+      "factor": 21.65599078341014,
+      "reduction_pct": 95.3823401108664
+    },
+    "wall_s": {
+      "before": 718.1502809153171,
+      "after": 3.0392421645810828,
+      "factor": 236.2925499272626,
+      "reduction_pct": 99.57679579812913
+    },
+    "cpu_s": {
+      "before": 687.409977,
+      "after": 2.085228,
+      "factor": 329.6569857109151,
+      "reduction_pct": 99.69665438824435
+    },
+    "peak_rss_bytes": {
+      "before": 1539883008,
+      "after": 132874240,
+      "factor": 11.589025893958077,
+      "reduction_pct": 91.37114707353145
+    },
+    "response_body_bytes": {
+      "before": 1121383756,
+      "after": 1121383756,
+      "factor": 1.0,
+      "reduction_pct": 0.0
+    },
+    "connections": {
+      "before": 1048,
+      "after": 193,
+      "factor": 5.430051813471502,
+      "reduction_pct": 81.58396946564885
+    }
+  },
+  "runs": 1
+}

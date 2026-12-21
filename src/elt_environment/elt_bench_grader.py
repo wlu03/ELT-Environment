@@ -20,7 +20,8 @@ from elt_taskgen.runtime.airbyte import (
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import (
-    DbtReplayError, DbtReplayMemoryError, dbt_package_manifest, fresh_storage, local_dbt_package, registered_submission,
+    DbtReplayError, DbtReplayMemoryError, dbt_package_manifest, fresh_storage, local_dbt_package,
+    offline_warehouse, registered_submission,
     reward, run_dbt, sandbox, settle_jobs, stage_submission, warehouse_rows,
 )
 from elt_environment.duckdb_target import duckdb_config
@@ -37,17 +38,50 @@ from pathlib import Path
 import sys
 import duckdb
 
+CHUNK_TYPES = {
+    'VARCHAR', 'DOUBLE', 'BOOLEAN', 'TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT',
+    'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT',
+}
+
+
+def export(query, path):
+    # Pandas chooses some formats (especially timestamp precision) across a
+    # whole column. Keep that behavior, including duplicate label handling.
+    names = [column[0] for column in query.description]
+    if len(names) != len(set(names)) or any(
+        str(column[1]) not in CHUNK_TYPES for column in query.description
+    ):
+        query.fetchdf().to_csv(path, index=False)
+        return
+
+    with path.open('w', encoding='utf-8', newline='') as output:
+        first = True
+        while True:
+            frame = query.fetch_df_chunk(16)  # 16 DuckDB vectors, normally 32,768 rows.
+            if first or len(frame):
+                frame.to_csv(output, index=False, header=first)
+            if not len(frame):
+                return
+            first = False
+            del frame
+
+
 with duckdb.connect('/duckdb/warehouse.duckdb', read_only=True, config={
     'enable_external_access': 'false', 'threads': '1', 'memory_limit': '768MB',
     'temp_directory': '/results/.spill',
 }) as database:
     for index, sql in enumerate(json.loads(sys.argv[1])):
+        dest = Path('/results') / f'{index}.csv'
+        pending = dest.with_suffix('.pending')
         try:
-            results = database.execute(sql).fetchdf()
+            export(database.execute(sql), pending)
         except (duckdb.CatalogException, duckdb.BinderException, duckdb.ConversionException) as error:
+            # A conversion can fail after successful batches. A partial CSV
+            # would be graded as a submitted mart instead of unreadable.
+            pending.unlink(missing_ok=True)
             print(f'Mart {index} could not be read: {type(error).__name__}', file=sys.stderr)
             continue
-        results.to_csv(Path('/results') / f'{index}.csv', index=False)
+        pending.replace(dest)
 """
 
 
@@ -70,6 +104,8 @@ def mart_queries(evaluation: Path, task: str, marts: list[str]) -> list[str]:
 
 def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output: Path, *,
                   timeout: float = 240):
+    import pandas as pd
+
     outputs = sorted(gold.glob("*.csv"))
     if not outputs:
         raise ValueError(f"{task}: no benchmark reference outputs")
@@ -208,8 +244,9 @@ def replay_rows(client: AirbyteClient, registered: list[str], connections: list[
                 raise
             print(f"Airbyte replay job {error.job_id} hit a system error, retrying replay", file=sys.stderr)
             continue
-        actual = (warehouse_rows(store, schema, sorted(counts), [])
-                  if (store / "warehouse.duckdb").is_file() else {})
+        with offline_warehouse(store) as database:
+            actual = (warehouse_rows(database, schema, sorted(counts), [])
+                      if (database / "warehouse.duckdb").is_file() else {})
         print(json.dumps({"stage": "el", "expected": counts, "actual": actual}), file=sys.stderr)
         if actual == counts or not any(failed_attempts(client, job) for job in jobs):
             return actual
@@ -286,9 +323,14 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
             install_packages = prepare_dbt_packages(submission, project, dbt_utils)
             timeout = runtime.get("dbt_timeout_s", 240)
             memory_gb = 5 if sum(counts.values()) >= 50_000_000 else 2
+            def transform(limit_gb):
+                with offline_warehouse(store) as database:
+                    run_dbt(database, submission, project, "elt_bench",
+                            install_packages=install_packages, timeout=timeout, memory_gb=limit_gb)
+                    return compare_marts(database, evaluation, gold, task_id, temp / "marts", timeout=timeout)
+
             try:
-                run_dbt(store, submission, project, "elt_bench",
-                        install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
+                tables = transform(memory_gb)
             except DbtReplayMemoryError:
                 if memory_gb >= 5:
                     raise
@@ -300,9 +342,7 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
                         raise DbtReplayError("clean retry did not reproduce the source counts")
                 except AirbyteSyncFailure as error:
                     raise DbtReplayError("clean retry could not reload the source tables") from error
-                run_dbt(store, submission, project, "elt_bench",
-                        install_packages=install_packages, timeout=timeout, memory_gb=5)
-            tables = compare_marts(store, evaluation, gold, task_id, temp / "marts", timeout=timeout)
+                tables = transform(5)
             print(json.dumps({"stage": "t", "marts": tables}), file=sys.stderr)
         elif el:
             print(json.dumps({"stage": "t", "status": "missing_unique_project"}), file=sys.stderr)

@@ -1,0 +1,44 @@
+{
+  "benchmark": "mongo_replica",
+  "runs": 3,
+  "order": [
+    "mount",
+    "stdin",
+    "stdin",
+    "mount",
+    "mount",
+    "stdin"
+  ],
+  "collections": {
+    "partsupp": {
+      "documents": 800000,
+      "sha256": "d3e417401fa78e5bf427ac0b34f990536157ecfc7bbe0c22129ce5753cf93763",
+      "bytes": 177544968,
+      "stdin": {
+        "wall_s": 17.285585707984865,
+        "docker_client_cpu_s": 0.2400000000000001,
+        "container_cpu_s": 34.049408
+      },
+      "mount": {
+        "wall_s": 14.244775583036244,
+        "docker_client_cpu_s": 0.020000000000000018,
+        "container_cpu_s": 28.34697
+      }
+    },
+    "projects": {
+      "documents": 664098,
+      "sha256": "5c8af4aa05980cf7a543dbb147b8b0c240e25fdcad3906a72fe0b7ed97791cda",
+      "bytes": 730969416,
+      "stdin": {
+        "wall_s": 34.24204833293334,
+        "docker_client_cpu_s": 0.9899999999999998,
+        "container_cpu_s": 68.19784399999998
+      },
+      "mount": {
+        "wall_s": 31.43433841597289,
+        "docker_client_cpu_s": 0.020000000000000018,
+        "container_cpu_s": 62.501834
+      }
+    }
+  }
+}

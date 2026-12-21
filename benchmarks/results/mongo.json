@@ -1,0 +1,75 @@
+{
+  "benchmark": "mongo",
+  "cases": 2,
+  "verified_sha256": "140c2b9e87756800db8d749a5233bb90eb9d2104063a59c2646190cf01557c4e",
+  "import_bytes": 908514384,
+  "metrics": {
+    "stage_wall_s": {
+      "before": 17.075995124992914,
+      "after": 9.276623417041264,
+      "factor": 1.840755451344949,
+      "reduction_pct": 45.67447841757853
+    },
+    "stage_cpu_s": {
+      "before": 16.865617,
+      "after": 8.952489,
+      "factor": 1.883902566090838,
+      "reduction_pct": 46.918698556951696
+    },
+    "stage_peak_rss_bytes": {
+      "before": 1533673472,
+      "after": 248201216,
+      "factor": 6.1791537395207605,
+      "reduction_pct": 83.81655414067174
+    },
+    "staged_bytes": {
+      "before": 960383620,
+      "after": 908514384,
+      "factor": 1.0570923662998384,
+      "reduction_pct": 5.400887199637994
+    },
+    "seed_wall_s": {
+      "before": 17.19360937399324,
+      "after": 0.41760824993252754,
+      "factor": 41.17162287088723,
+      "reduction_pct": 97.57114262137307
+    },
+    "seed_cpu_s": {
+      "before": 16.670123,
+      "after": 0.38493900000000003,
+      "factor": 43.3058822306911,
+      "reduction_pct": 97.69084487259032
+    },
+    "seed_peak_rss_bytes": {
+      "before": 5382881280,
+      "after": 176865280,
+      "factor": 30.434923575729503,
+      "reduction_pct": 96.71430093290112
+    },
+    "wall_s": {
+      "before": 34.269604498986155,
+      "after": 9.694231666973792,
+      "factor": 3.5350511186704447,
+      "reduction_pct": 71.71186592695989
+    },
+    "cpu_s": {
+      "before": 33.535740000000004,
+      "after": 9.349153,
+      "factor": 3.587035103607782,
+      "reduction_pct": 72.12182286718588
+    },
+    "peak_rss_bytes": {
+      "before": 5382881280,
+      "after": 248201216,
+      "factor": 21.687570136642684,
+      "reduction_pct": 95.38906390296611
+    },
+    "temporary_bytes": {
+      "before": 908514384,
+      "after": 0,
+      "factor": null,
+      "reduction_pct": 100.0
+    }
+  },
+  "runs": 3
+}

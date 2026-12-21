@@ -122,6 +122,16 @@ assert r.AIRBYTE == 'elt-grader-02-control-plane'
 assert r.LOCAL_ROOT == r.WORKER.storage
 assert r.BenchmarkRuntime().storage.parent == r.LOCAL_ROOT
 assert r.WORKER.gateway_port == 18202
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from elt_bench_sources import write_records
+from elt_taskgen.runtime import source_server
+assert Path(source_server.__file__).resolve().is_relative_to(r.TASKGEN.resolve())
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    write_records(BytesIO(b"id,label\\n1,one\\n2,two\\n"), root / "page.json", page_size=1)
+    assert source_server.read_rest_records(root) == [{"id": 1, "label": "one"}, {"id": 2, "label": "two"}]
 """
         if not Path(env["ELT_PILOT_TASKGEN"]).exists():
             self.skipTest("Requires the reference taskgen checkout")

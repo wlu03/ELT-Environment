@@ -1,0 +1,29 @@
+{
+  "before": {
+    "mode": "reused",
+    "reads": 64,
+    "correct": 30,
+    "missing": 5,
+    "stale": 29,
+    "median_read_s": 0.5102314369869418,
+    "total_read_s": 31.564272957271896
+  },
+  "after": {
+    "mode": "isolated",
+    "reads": 64,
+    "correct": 64,
+    "missing": 0,
+    "stale": 0,
+    "median_read_s": 0.5180047079920769,
+    "total_read_s": 33.11232404457405
+  },
+  "extended_read_check": {
+    "mode": "isolated",
+    "reads": 128,
+    "correct": 128,
+    "missing": 0,
+    "stale": 0,
+    "median_read_s": 0.4922126040328294,
+    "total_read_s": 66.6645792555064
+  }
+}

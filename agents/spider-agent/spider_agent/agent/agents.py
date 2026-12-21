@@ -1,24 +1,15 @@
-import base64
-import json
 import logging
 import os
 import re
-import time
-import subprocess
-import uuid
-from http import HTTPStatus
-from io import BytesIO
-from typing import Dict, List
-from spider_agent.agent.prompts import BIGQUERY_SYSTEM, LOCAL_SYSTEM, DBT_SYSTEM, SNOWFLAKE_SYSTEM, CH_SYSTEM, PG_SYSTEM,REFERENCE_PLAN_SYSTEM, ELT_SYSTEM
-from spider_agent.agent.action import Action, Bash, Terminate, CreateFile, EditFile, LOCAL_DB_SQL, BIGQUERY_EXEC_SQL, SNOWFLAKE_EXEC_SQL, BQ_GET_TABLES, BQ_GET_TABLE_INFO, BQ_SAMPLE_ROWS, SF_GET_TABLES, SF_GET_TABLE_INFO, SF_SAMPLE_ROWS
+from typing import Dict, List, Optional
+
+from spider_agent.agent.prompts import ELT_ACTION_HELP, ELT_SYSTEM
+from spider_agent.agent.action import (
+    Action, Bash, Terminate, CreateFile, EditFile, SNOWFLAKE_EXEC_SQL,
+    SF_GET_TABLES, SF_GET_TABLE_INFO, SF_SAMPLE_ROWS,
+)
 from spider_agent.envs.spider_agent import Spider_Agent_Env
 from spider_agent.agent.models import call_llm
-
-
-from openai import AzureOpenAI
-from typing import Dict, List, Optional, Tuple, Any, TypedDict
-
-
 
 
 logger = logging.getLogger("spider_agent")
@@ -38,6 +29,8 @@ class PromptAgent:
         use_plan=False
     ):
         
+        if min(max_steps, max_tokens, max_memory_length) <= 0:
+            raise ValueError("Use positive step, token and memory limits")
         self.model = model
         self.max_tokens = max_tokens
         self.top_p = top_p
@@ -54,7 +47,8 @@ class PromptAgent:
         self.env = None
         self.codes = []
         self.work_dir = "/workspace"
-        self.use_plan = use_plan
+        if use_plan:
+            raise ValueError("ELT runs exclude reference plans from solver instructions")
         
     def set_env_and_task(self, env: Spider_Agent_Env):
         self.env = env
@@ -65,16 +59,11 @@ class PromptAgent:
         self.codes = []
         self.history_messages = []
         self.instruction = self.env.task_config['instruction']
-        if 'plan' in self.env.task_config:
-            self.reference_plan = self.env.task_config['plan']
         
         self._AVAILABLE_ACTION_CLASSES = [Bash, Terminate, CreateFile, EditFile, SNOWFLAKE_EXEC_SQL, SF_GET_TABLES, SF_GET_TABLE_INFO, SF_SAMPLE_ROWS]
-        action_space = "".join([action_cls.get_action_description() for action_cls in self._AVAILABLE_ACTION_CLASSES])
+        action_space = "\n\n".join(ELT_ACTION_HELP[cls.__name__] for cls in self._AVAILABLE_ACTION_CLASSES)
         self.system_message = ELT_SYSTEM.format(work_dir=self.work_dir, action_space=action_space, task=self.instruction, max_steps=self.max_steps)
 
-        
-        if self.use_plan:
-            self.system_message += REFERENCE_PLAN_SYSTEM.format(plan=self.reference_plan)
         
         self.history_messages.append({
             "role": "system",
@@ -120,11 +109,11 @@ class PromptAgent:
             if response not in ("context_length_exceeded", "rate_limit_exceeded",
                                 "max_tokens", "unknown_error"):
                 raise RuntimeError(f"Failed to call LLM, response: {response}")
-            if not os.environ.get("ELT_PILOT_TRACE"):
-                self.history_messages = self.history_messages[:1] + self.history_messages[3:]
-                continue
             if response == "context_length_exceeded":
-                raise RuntimeError(response)
+                if os.environ.get("ELT_PILOT_TRACE"):
+                    raise RuntimeError(response)
+                pairs = (len(self.history_messages) - 1) // 2
+                self.history_messages = self.history_messages[:1] + self.history_messages[1 + 2 * ((pairs + 1) // 2):]
             # Retry transient errors with the same history.
         else:
             raise RuntimeError(f"Failed to call LLM after {MAX_PROVIDER_ATTEMPTS} attempts")
@@ -137,8 +126,6 @@ class PromptAgent:
             logger.warning("Failed to parse action from response")
             action = None
         
-        logger.info("Observation: %s", obs)
-        logger.info("Response: %s", response)
 
         self._add_message(obs, thought, action)
         self.observations.append(obs)
@@ -261,46 +248,3 @@ class PromptAgent:
             "trajectory": trajectory
         }
         return trajectory_log
-            
-
-
-if __name__ == "__main__":
-    agent = PromptAgent()
-    response = """
-BIGQUERY_EXEC_SQL(sql_query=\"\"\"
-WITH purchase_users AS (
-  SELECT DISTINCT user_pseudo_id
-  FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
-  WHERE event_name = 'purchase' AND _TABLE_SUFFIX BETWEEN '20201201' AND '20201231'
-),
-pageviews AS (
-  SELECT user_pseudo_id, COUNT(*) AS pageviews
-  FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*`
-  WHERE event_name = 'page_view' AND _TABLE_SUFFIX BETWEEN '20201201' AND '20201231'
-  GROUP BY user_pseudo_id
-),
-pageviews_by_user AS (
-  SELECT 
-    p.user_pseudo_id, 
-    p.pageviews,
-    CASE WHEN pu.user_pseudo_id IS NOT NULL THEN 'purchaser' ELSE 'non-purchaser' END AS user_type
-  FROM pageviews p
-  LEFT JOIN purchase_users pu ON p.user_pseudo_id = pu.user_pseudo_id
-)
-SELECT user_type, AVG(pageviews) AS avg_pageviews
-FROM pageviews_by_user
-GROUP BY user_type
-\"\"\", is_save=True, save_path="avg_pageviews_dec_2020.csv")
-"""
-
-    response = """
-BIGQUERY_EXEC_SQL(sql_query=\"\"\"
-SELECT DISTINCT user_pseudo_id
-FROM bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*
-WHERE event_name = 'purchase' AND _TABLE_SUFFIX BETWEEN '20201201' AND '20201231'
-\"\"\", is_save=False)
-"""
-
-
-    action = agent.parse_action(response)
-    print(action)

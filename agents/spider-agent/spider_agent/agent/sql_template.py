@@ -115,164 +115,90 @@ except Exception as e:
 """
 
 
-SF_EXEC_SQL_QUERY_TEMPLATE = """
-import os
+# ELT workspaces contain the assigned Snowflake settings in config.yaml.
+# The separate namespace administrator's file stays on the host.
+_SF_CONNECT = """
 import json
-import pandas as pd
+from pathlib import Path
 import snowflake.connector
+import yaml
 
-# Load Snowflake credentials
-snowflake_credential = json.load(open("/workspace/snowflake_credential.json"))
+def identifier(name):
+    return '"' + name.replace('"', '""') + '"'
 
-# Connect to Snowflake
-conn = snowflake.connector.connect(
-    **snowflake_credential
-)
-cursor = conn.cursor()
-
-# Define the SQL query
-sql_query = f\"\"\"
-
-{sql_query}
-
-
-\"\"\"
-
-# Execute the SQL query
-cursor.execute(sql_query)
-
-try:
-    # Fetch the results
-    results = cursor.fetchall()
-    columns = [desc[0] for desc in cursor.description]
-    df = pd.DataFrame(results, columns=columns)
-
-    # Check if the result is empty
-    if df.empty:
-        print("No data found for the specified query.")
+config = Path("/workspace/config.yaml")
+if config.is_file():
+    settings = yaml.safe_load(config.read_bytes())["snowflake"]["config"]
+    keys = ("account", "host", "role", "warehouse", "database", "schema")
+    credentials = dict((k, settings[k]) for k in keys if settings.get(k))
+    credentials["user"] = settings.get("username") or settings.get("user")
+    if settings.get("private_key_file"):
+        credentials["private_key_file"] = settings["private_key_file"]
+        credentials["authenticator"] = "SNOWFLAKE_JWT"
     else:
-        # Save or print the results based on the is_save flag
-        if {is_save}:
-            df.to_csv("{save_path}", index=False)
-            print(f"Results saved to {save_path}")
+        credentials["password"] = settings["password"]
+else:
+    # Standalone SQL workspaces have no ELT configuration.
+    credentials = json.loads(Path("/workspace/snowflake_credential.json").read_bytes())
+"""
+
+SF_EXEC_SQL_QUERY_TEMPLATE = _SF_CONNECT + """
+import pandas as pd
+
+with snowflake.connector.connect(**credentials) as conn, conn.cursor() as cursor:
+    cursor.execute({sql_query!r})
+    if cursor.description:
+        df = pd.DataFrame(cursor.fetchall(), columns=[col[0] for col in cursor.description])
+        if {is_save!r}:
+            df.to_csv({save_path!r}, index=False)
+            print("Results saved to", {save_path!r})
+        elif df.empty:
+            print("No data found for the specified query.")
         else:
             print(df)
-except Exception as e:
-    print("Error occurred while fetching data: ", e)
-finally:
-    cursor.close()
-    conn.close()
 """
 
-SF_GET_TABLE_INFO_TEMPLATE = """
-import os
-import json
+SF_GET_TABLE_INFO_TEMPLATE = _SF_CONNECT + """
 import pandas as pd
-import snowflake.connector
 
-# Load Snowflake credentials
-snowflake_credential = json.load(open("/workspace/snowflake_credential.json"))
-
-# Connect to Snowflake
-conn = snowflake.connector.connect(
-    **snowflake_credential
-)
-cursor = conn.cursor()
-
-
-query = f\"\"\"
-SELECT
-    column_name,
-    data_type,
-    comment
-FROM
-    \"{database_name}\".INFORMATION_SCHEMA.COLUMNS
-WHERE
-    table_schema = '{schema_name}' AND
-    table_name = '{table}'
-\"\"\"
-cursor.execute(query)
-
-try:
-    df = pd.DataFrame(cursor.fetchall(), columns=['column_names', 'column_types', 'description'])
-    if df.empty:
-        print("No data found for the specified query.")
-    else:
-        df.to_csv("{save_path}", index=False)
-        print(f"Results saved to {save_path}")
-except Exception as e:
-    print("Error occurred while fetching data: ", e)
-finally:
-    cursor.close()
-    conn.close()
+with snowflake.connector.connect(**credentials) as conn, conn.cursor() as cursor:
+    cursor.execute(
+        "SELECT column_name, data_type, comment FROM " + identifier({database_name!r})
+        + ".INFORMATION_SCHEMA.COLUMNS WHERE table_schema = %s AND table_name = %s "
+          "ORDER BY ordinal_position",
+        ({schema_name!r}, {table!r}),
+    )
+    df = pd.DataFrame(cursor.fetchall(), columns=["column_names", "column_types", "description"])
+    df.to_csv({save_path!r}, index=False)
+    print("Results saved to", {save_path!r})
 """
 
-SF_GET_TABLES_TEMPLATE = """
-import os
-import json
+SF_GET_TABLES_TEMPLATE = _SF_CONNECT + """
 import pandas as pd
-import snowflake.connector
 
-# Load Snowflake credentials
-snowflake_credential = json.load(open("/workspace/snowflake_credential.json"))
-
-# Connect to Snowflake
-conn = snowflake.connector.connect(
-    **snowflake_credential
-)
-cursor = conn.cursor()
-
-query = f\"\"\"
-SELECT table_name, comment
-FROM \"{database_name}\".INFORMATION_SCHEMA.TABLES
-WHERE table_schema = '{schema_name}'
-\"\"\"
-
-cursor.execute(query)
-
-tables_information = cursor.fetchall()
-dataset_metadata = pd.DataFrame(tables_information, columns=['table_name', 'description'])
-df = pd.DataFrame(dataset_metadata)
-df.to_csv(\"{save_path}\", index=False)
-print(f"Results saved to {save_path}")
-
+with snowflake.connector.connect(**credentials) as conn, conn.cursor() as cursor:
+    cursor.execute(
+        "SELECT table_name, comment FROM " + identifier({database_name!r})
+        + ".INFORMATION_SCHEMA.TABLES WHERE table_schema = %s ORDER BY table_name",
+        ({schema_name!r},),
+    )
+    df = pd.DataFrame(cursor.fetchall(), columns=["table_name", "description"])
+    df.to_csv({save_path!r}, index=False)
+    print("Results saved to", {save_path!r})
 """
 
-SF_SAMPLE_ROWS_TEMPLATE = """
-import os
-import json
-import pandas as pd
-import snowflake.connector
-
-# Load Snowflake credentials
-snowflake_credential = json.load(open("/workspace/snowflake_credential.json"))
-
-# Connect to Snowflake
-conn = snowflake.connector.connect(
-    **snowflake_credential
-)
-cursor = conn.cursor()
-
-
-query = f\"\"\"
-        SELECT
-        *
-        FROM
-            \"{database_name}\".\"{schema_name}\".\"{table}\"
-        TABLESAMPLE BERNOULLI (1)
-        LIMIT {row_number};
-        ;
-\"\"\"  
-query_job = client.query(query)
-output = query_job.result().to_dataframe()
-sample_rows = output.to_dict(orient='records')
-json_data = json.dumps(sample_rows, indent=4, default=str)
-with open({save_path}, 'w') as json_file: 
-    json_file.write(json_data)
-print(f"Sample rows saved to {save_path}")
-
+SF_SAMPLE_ROWS_TEMPLATE = _SF_CONNECT + """
+relation = ".".join(map(identifier, ({database_name!r}, {schema_name!r}, {table!r})))
+count = int({row_number!r})
+if count <= 0:
+    raise ValueError("row_number must be positive")
+with snowflake.connector.connect(**credentials) as conn, conn.cursor() as cursor:
+    cursor.execute("SELECT * FROM " + relation + " SAMPLE ROW (" + str(count) + " ROWS)")
+    names = [column[0] for column in cursor.description]
+    rows = [dict(zip(names, row)) for row in cursor.fetchall()]
+    Path({save_path!r}).write_text(json.dumps(rows, default=str), encoding="utf-8")
+    print("Sample rows saved to", {save_path!r})
 """
-
 
 
 

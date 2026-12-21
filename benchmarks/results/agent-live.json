@@ -1,0 +1,30 @@
+{
+  "task": "tiktok_ads",
+  "model_requests": 0,
+  "all_streams_match": true,
+  "streams": 7,
+  "rows": 26,
+  "terraform_apply_s": 54.56,
+  "sync_s": {
+    "flat_files": 50.45,
+    "mongodb": 55.37,
+    "postgres": 50.3,
+    "custom_api": 50.36,
+    "aws_s3": 70.35
+  },
+  "gateway": {
+    "GET workspaces 200": 1,
+    "POST sources 200": 5,
+    "GET sources 200": 5,
+    "POST destinations 200": 1,
+    "GET destinations 200": 1,
+    "POST connections 200": 5,
+    "POST jobs 200": 5,
+    "GET jobs 200": 61
+  },
+  "check_streams": "pass",
+  "check_job_status": "pass",
+  "dbt_source_totals": "pass",
+  "live_elapsed_s": 334.7,
+  "workspace_roster_unchanged": true
+}

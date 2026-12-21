@@ -1,35 +1,42 @@
 # ELT-Environment
 
-Run ELT-Bench agents on Tinker, grade their submitted ELT pipelines with
-hidden replay, and train on multi-turn trajectories.
+Run ELT-Bench agents on Tinker, grade submitted ELT pipelines by replaying
+them in a fresh warehouse, and train on multi-turn trajectories.
 
 ## Setup
 
-1. Put `ELT-taskgen/` beside this checkout and run `uv sync` with Python 3.12.
-2. Copy [`.env.example`](.env.example) to `.env` and set `TINKER_API_KEY` and
-   `TINKER_PROJECT_ID` locally.
-3. Install the selected [agent runner and Docker image](agents/README.md) in
-   a separate worker environment.
-4. Place frozen bundles under `training-data/` or pass `releases_root`. Each
-   task needs `public/<task_id>/` and `private/<task_id>/`. Provision Airbyte
-   and the source services, then install the matching development inputs.
+1. Put the [tested ELT-taskgen checkout](https://github.com/wlu03/ELT-taskgen/tree/6686ddffce97afb7ef9bb74b868cbff7d05dcd81)
+   beside this repository. Run `uv sync --frozen` in `ELT-Environment/` with
+   Python 3.12.
+2. For model runs, copy [`.env.example`](.env.example) to `.env` and set
+   `TINKER_API_KEY` and `TINKER_PROJECT_ID` locally. Offline checks need no key.
+3. Follow the [agent setup guide](docs/AGENT_STARTUP.md) to select a worker
+   interpreter and build the solver image for your harness.
 
-The DuckDB evaluator accepts all 11 harnesses. The five original runners
-are `swe`, `openhands`, `codex`, `claude` and `spider`. See the
-[additional DuckDB runners](agents/harnesses/README.md) for the other six.
-Cloud runs need an external grader. Spider supports Snowflake. The other
-four original runners also support Databricks and Redshift.
+### DuckDB development target
 
-## Run one task
+Both DuckDB launchers support 11 harnesses. The original five are `swe`
+(default), `openhands`, `claude`, `codex` and `spider`. The
+[additional six](agents/harnesses/README.md) are `pi`, `mini-swe`, `opencode`,
+`codex-cli`, `deep-agents` and `minimax-code`. Follow the
+[DuckDB evaluation guide](docs/DUCKDB_EVALUATION.md) for local Airbyte,
+solver images, generated bundles and replay.
 
-Follow the [DuckDB evaluation guide](docs/DUCKDB_EVALUATION.md) to prepare
-the benchmark assets and local Airbyte images. With `ELT-Bench/` beside this
-checkout, validate the inputs before starting a run.
+The [cloud runners](agents/README.md#cloud-runners) use `codex` for the
+OpenAI Agents SDK. SWE-agent, Claude, Codex SDK and OpenHands support
+Snowflake, Databricks and Redshift. Spider supports Snowflake only.
+Cloud probes and training require an external grader.
+
+### Inkling on ELT-Bench
+
+Prepare the [benchmark checkout, assets and Inkling packages](docs/DUCKDB_EVALUATION.md#run-the-100-task-benchmark).
+The first command checks the inputs offline. The second runs one task.
 
 ```bash
-../ELT-taskgen/.venv/bin/python runtime/elt_bench_evaluation.py --check
-../ELT-taskgen/.venv/bin/python runtime/elt_bench_evaluation.py \
-  --agent swe --model inkling-mini --task-id trains --output .state/trains
+.venv/bin/python runtime/elt_bench_evaluation.py --check
+PYTHONPATH="$PWD/.state/inkling-mini-evaluation/tinker" .venv/bin/python \
+  runtime/elt_bench_evaluation.py --agent swe --model inkling-mini \
+  --task-id trains --output .state/trains
 ```
 
 Each attempt gets a fresh development workspace. The grader replays the
@@ -44,8 +51,9 @@ pilot directory when changing grading modes.
 
 ## Probe and train
 
-Point `agent_python` at the worker interpreter and `grader_command` at a
-hidden replay grader matching the task destination.
+For direct probes and training, install development inputs and supply a
+[release and grader](docs/DUCKDB_EVALUATION.md#use-a-generated-bundle-or-custom-grader)
+for the target warehouse. Point `agent_python` at the worker interpreter.
 
 ```bash
 .venv/bin/python -m elt_environment.probe \
@@ -62,6 +70,10 @@ log probabilities, and rewards.
 
 ## Harness comparisons
 
+See the [comparison rules](docs/AGENT_STARTUP.md#keep-comparisons-interpretable),
+[measured improvements and limits](docs/PERFORMANCE.md) and
+[reproduction commands](benchmarks/README.md) for startup and replay.
+
 Use the [original ELT-Bench control](https://github.com/wlu03/ELT-Environment/tree/harness-tax/original-elt-bench)
 and [fixed-and-new branch](https://github.com/wlu03/ELT-Environment/tree/harness-tax/fixed-and-new)
 for the harness-tax study. The [paired evaluation protocol](docs/harness-tax.md)
@@ -72,6 +84,12 @@ holds the tasks, model, and grader constant across arms.
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 ```
+
+The [offline replay checks](benchmarks/README.md#quick-check) also exercise
+the source loaders and grader against the local ELT-Bench assets. With the
+[generated inputs and solver images](benchmarks/README.md#agent-startup-and-reward-isolation)
+installed, use `.venv/bin/python benchmarks/verify.py --generated-inputs --agents`
+to include scripted client sessions.
 
 See the [architecture](docs/ARCHITECTURE.md), [task layout](docs/TASK_ANATOMY.md),
 and [Tinker integration](docs/TINKER_INTEGRATION.md) for implementation details.

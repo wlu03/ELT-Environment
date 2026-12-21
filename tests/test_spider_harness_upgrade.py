@@ -1,6 +1,7 @@
 """Exercise Spider's real action parser and loop without Docker or model calls."""
 
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -169,6 +170,17 @@ class SpiderHarnessTests(unittest.TestCase):
         self.assertEqual(cost, 0.75)
         self.assertEqual(model.call_args_list[0].args[0]["messages"][0],
                          model.call_args_list[1].args[0]["messages"][0])
+
+    def test_traced_pilot_overflow_does_not_retry_or_shorten_history(self):
+        agent, _, model = self.setup_run([bash("ls")], lambda _: ("", False))
+        agent.predict("first")
+        history = list(agent.history_messages)
+        model.side_effect = [(False, "context_length_exceeded", 0.25)]
+        with patch.dict(os.environ, {"ELT_PILOT_TRACE": "fixture"}):
+            with self.assertRaisesRegex(RuntimeError, "context_length_exceeded"):
+                agent.predict("second")
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(agent.history_messages, history)
 
     def test_new_task_resets_previous_responses(self):
         agent, env, model = self.setup_run([terminate("first"), terminate("second")],

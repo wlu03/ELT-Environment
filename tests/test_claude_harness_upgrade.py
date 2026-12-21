@@ -10,6 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+# Load PyYAML before patching sys.modules. Its C loader caches Python classes.
+import yaml
+
 from elt_environment.agent_worker import configure_claude_duckdb
 
 
@@ -61,7 +64,7 @@ class ClaudeHarnessTests(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             inputs = root / "inputs" / "fixture"
             inputs.mkdir(parents=True)
-            (inputs / "config.yaml").write_text("fixture: true\n")
+            (inputs / "config.yaml").write_text(yaml.safe_dump({"fixture": True}))
             workspace = root / "workspace"
             result = workspace / "result.json"
             with (
@@ -85,7 +88,7 @@ class ClaudeHarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bounded Read ranges", opts.system_prompt)
         self.assertIn("relevant resource", opts.system_prompt)
         self.assertIn("Preserve command exit status", opts.system_prompt)
-        self.assertIn("terraform apply", seen["prompt"])
+        self.assertIn("Initialize, validate, plan and apply Terraform", seen["prompt"])
         stop.assert_called_once_with("experiment-fixture")
         self.assertTrue(value["finished"])
         self.assertEqual(value["trajectory"][0]["content"][0]["id"], tool_id)

@@ -1,0 +1,39 @@
+{
+  "model_requests": 0,
+  "service": "local Airbyte",
+  "guide_sha256": "3dd1ab9661dd4776167541577f76c3550757e0f058c5c04a12368d696ff7143d",
+  "runs": [
+    {
+      "suite": "generated",
+      "task": "dbt__snapchat_ads__snapchat_ads__campaign_country_report_ea22e01a",
+      "agent": "claude",
+      "agent_feedback": true,
+      "wall_s": 18.72,
+      "gateway": {
+        "GET workspaces 200": 4,
+        "GET workspaces 403": 2,
+        "POST sources 403": 1,
+        "POST destinations 403": 2
+      },
+      "workspace_roster_unchanged": true,
+      "neutral_workspace_name": true,
+      "output_schema_checked": true
+    },
+    {
+      "suite": "original",
+      "task": "amplitude",
+      "agent": "openhands",
+      "agent_feedback": false,
+      "wall_s": 18.02,
+      "gateway": {
+        "GET workspaces 200": 4,
+        "GET workspaces 403": 2,
+        "POST sources 403": 1,
+        "POST destinations 403": 2
+      },
+      "workspace_roster_unchanged": true,
+      "neutral_workspace_name": true,
+      "output_schema_checked": true
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "original": {
+    "postgres": 94,
+    "mongodb": 88,
+    "custom_api": 86,
+    "aws_s3": 75,
+    "flat_files": 85,
+    "tasks": 100,
+    "streams": 835,
+    "models": 202,
+    "offline_dbt_utils": 4
+  },
+  "generated": {
+    "postgres": 49,
+    "mongodb": 41,
+    "custom_api": 47,
+    "aws_s3": 47,
+    "flat_files": 43,
+    "warehouse_instructions_corrected": 50,
+    "tasks_with_catalog_sizes": 5,
+    "catalog_row_counts_removed": 30,
+    "tasks": 50,
+    "streams": 623,
+    "models": 210,
+    "offline_dbt_utils": 0
+  },
+  "shared_guide_sha256": "3dd1ab9661dd4776167541577f76c3550757e0f058c5c04a12368d696ff7143d",
+  "sha256": "10644e53e6ad9bbba5509c51dd40d5fd5c3ecdcc8346d1cf627e650e5e2831be"
+}

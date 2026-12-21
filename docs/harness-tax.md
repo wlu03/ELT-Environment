@@ -5,6 +5,15 @@
 | `harness-tax/original-elt-bench` | The five original runtimes, copied from the committed sibling `ELT-Bench/` at `55dcefcca9e51173c7871aca84c54b09f0137091`. |
 | `harness-tax/fixed-and-new` | The corrected five and five additional DuckDB clients. |
 
+For the original five-runner control, use a separate checkout pinned to
+the historical revision. This keeps the original runner files and dependencies
+independent of ongoing changes on `main`.
+
+```bash
+git fetch origin harness-tax/original-elt-bench
+git worktree add --detach ../ELT-Environment-control d11217e4b53de5c3a6f85384a29832fc95250541
+```
+
 The original fixed-and-new run uses **10 harnesses**.
 
 - Fixed legacy runners: `spider`, `swe`, `openhands`, `codex` (Agents SDK), `claude`.

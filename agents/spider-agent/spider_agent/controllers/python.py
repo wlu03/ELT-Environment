@@ -173,44 +173,24 @@ class PythonController:
         script_content = SF_EXEC_SQL_QUERY_TEMPLATE.format(
             sql_query=sql_query, is_save=is_save, save_path=save_path)
 
-        temp_file_path = "temp_sql_script.py" 
-        observation = self.execute_python_file(temp_file_path, script_content)
-        self.execute_command(f"rm {temp_file_path}")
-        if observation.startswith(f'File "{temp_file_path}"'):
-            observation = observation.split("\n", 1)[1]
-        return observation
+        return self.execute_command("python3 -c " + shlex.quote(script_content))
     
     def execute_sf_get_tables(self, action):
         database_name, schema_name, save_path = action.database_name, action.schema_name, action.save_path 
         script_content = SF_GET_TABLES_TEMPLATE.format(database_name=database_name, schema_name=schema_name, save_path=save_path)
-        temp_file_path = "temp_sql_script.py" 
-        observation = self.execute_python_file(temp_file_path, script_content)
-        self.execute_command(f"rm {temp_file_path}")
-        if observation.startswith(f'File "{temp_file_path}"'):
-            observation = observation.split("\n", 1)[1]
-        return observation
+        return self.execute_command("python3 -c " + shlex.quote(script_content))
     
     def execute_sf_get_table_info(self, action):
         database_name, schema_name, table, save_path = action.database_name, action.schema_name, action.table, action.save_path
         script_content = SF_GET_TABLE_INFO_TEMPLATE.format(
             database_name=database_name, schema_name=schema_name, table=table, save_path=save_path)
-        temp_file_path = "temp_sql_script.py" 
-        observation = self.execute_python_file(temp_file_path, script_content)
-        self.execute_command(f"rm {temp_file_path}")
-        if observation.startswith(f'File "{temp_file_path}"'):
-            observation = observation.split("\n", 1)[1]
-        return observation
+        return self.execute_command("python3 -c " + shlex.quote(script_content))
     
     def execute_sf_sample_rows(self, action):
         database_name, schema_name, table, row_number, save_path = action.database_name, action.schema_name, action.table, action.row_number, action.save_path
         script_content = SF_SAMPLE_ROWS_TEMPLATE.format(
             database_name=database_name, schema_name=schema_name, table=table, row_number=row_number, save_path=save_path)
-        temp_file_path = "temp_sql_script.py" 
-        observation = self.execute_python_file(temp_file_path, script_content)
-        self.execute_command(f"rm {temp_file_path}")
-        if observation.startswith(f'File "{temp_file_path}"'):
-            observation = observation.split("\n", 1)[1]
-        return observation
+        return self.execute_command("python3 -c " + shlex.quote(script_content))
 
 
     

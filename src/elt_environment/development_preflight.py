@@ -6,14 +6,20 @@ from pathlib import Path
 import yaml
 
 
+def source_streams(config: dict, source: str) -> list[str]:
+    if source == "flat_files":
+        return [row["table"] for row in config.get(source, [])]
+    if source == "aws_s3":
+        return [row["table"] for row in config.get(source, {}).get("data", [])]
+    return config.get(source, {}).get("config", {}).get("tables", [])
+
+
 def missing_streams(config: dict, state: dict) -> list[str]:
     expected = {
         name
-        for source in ("postgres", "mongodb", "custom_api")
-        for name in config.get(source, {}).get("config", {}).get("tables", [])
+        for source in ("postgres", "mongodb", "custom_api", "flat_files", "aws_s3")
+        for name in source_streams(config, source)
     }
-    expected.update(row["table"] for row in config.get("flat_files", []))
-    expected.update(row["table"] for row in config.get("aws_s3", {}).get("data", []))
     applied = {
         stream["name"].casefold()
         for resource in state.get("resources", [])

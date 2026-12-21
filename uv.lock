@@ -350,6 +350,10 @@ source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "elt-taskgen" },
+    { name = "numpy" },
+    { name = "packaging" },
+    { name = "pandas" },
+    { name = "pydantic-core" },
     { name = "pyyaml" },
     { name = "tinker" },
     { name = "tinker-cookbook" },
@@ -366,6 +370,10 @@ dev = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14,<4" },
     { name = "elt-taskgen", editable = "../ELT-taskgen" },
+    { name = "numpy", specifier = ">=2,<3" },
+    { name = "packaging", specifier = ">=24" },
+    { name = "pandas", specifier = ">=3,<4" },
+    { name = "pydantic-core", specifier = ">=2.23,<3" },
     { name = "pyyaml", specifier = ">=6,<7" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.12,<1" },
     { name = "tinker", specifier = "==0.38.0" },
