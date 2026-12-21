@@ -10,6 +10,9 @@ Uses one Docker container per task, copies the selected destination's input
 bundle into the mount point, and resets that warehouse namespace before each
 run. The host connects to the OpenHands agent server in the task container.
 The terminal, file editor, grep, and glob tools work in its `/workspace`.
+Only a successful `finish` tool invocation counts as submission. A plain
+message triggers a bounded follow-up in the same conversation. See
+[submission and recovery](../../docs/harness-tax.md#submission-and-recovery).
 
 ## Setup
 
@@ -62,6 +65,15 @@ python agents/openhands/run.py --destination redshift --only books \
 
 The `--model` flag takes a LiteLLM-style `provider/model` string
 (e.g. `anthropic/claude-opus-4-7`, `openai/gpt-4o`).
+
+The no-summary pilot sets `ELT_PILOT_TRACE` to the trace directory. In that
+mode the client and remote agent run with the condenser disabled.
+
+Outside the pilot, OpenHands compacts history after 48 events or an estimated 32,000 input
+tokens. The SDK keeps the original instructions and recent complete tool rounds
+during ordinary compaction. Generating a summary uses a model call. Each
+terminal observation waits up to two minutes without killing the command. Poll
+with an empty terminal command if it reports that the process is still running.
 
 Results go to
 `agents/output/openhands-<model>-<suffix>-<destination>/<db>/openhands/result.json`

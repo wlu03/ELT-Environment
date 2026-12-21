@@ -1,6 +1,7 @@
 import logging
+import os
 import re
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from spider_agent.agent.prompts import ELT_ACTION_HELP, ELT_SYSTEM
 from spider_agent.agent.action import (
@@ -12,6 +13,8 @@ from spider_agent.agent.models import call_llm
 
 
 logger = logging.getLogger("spider_agent")
+MAX_PROVIDER_ATTEMPTS = 4
+MAX_CONSECUTIVE_PARSE_FAILURES = 4
 
 
 class PromptAgent:
@@ -81,9 +84,7 @@ class PromptAgent:
             , "The number of observations and actions should be the same."
 
         step_cost = 0
-        # Only a context overflow justifies removing complete turns. Keep
-        # the original instruction and current observation for one retry.
-        for attempt in range(2):
+        for _ in range(MAX_PROVIDER_ATTEMPTS):
             messages = self.history_messages.copy()
             messages.append({
                 "role": "user",
@@ -102,23 +103,27 @@ class PromptAgent:
                 "temperature": self.temperature
             })
             step_cost += cost
+            response = response.strip() if isinstance(response, str) else ""
             if status:
-                response = response.strip()
                 break
-            if response != "context_length_exceeded" or attempt or len(self.history_messages) < 3:
-                raise RuntimeError(f"Spider model request failed ({response})")
-            pairs = (len(self.history_messages) - 1) // 2
-            self.history_messages = self.history_messages[:1] + self.history_messages[1 + 2 * ((pairs + 1) // 2):]
+            if response not in ("context_length_exceeded", "rate_limit_exceeded",
+                                "max_tokens", "unknown_error"):
+                raise RuntimeError(f"Failed to call LLM, response: {response}")
+            if response == "context_length_exceeded":
+                if os.environ.get("ELT_PILOT_TRACE"):
+                    raise RuntimeError(response)
+                pairs = (len(self.history_messages) - 1) // 2
+                self.history_messages = self.history_messages[:1] + self.history_messages[1 + 2 * ((pairs + 1) // 2):]
+            # Retry transient errors with the same history.
+        else:
+            raise RuntimeError(f"Failed to call LLM after {MAX_PROVIDER_ATTEMPTS} attempts")
 
+        thought_match = re.search(r'Thought:(.*?)Action', response, flags=re.DOTALL)
+        thought = thought_match.group(1).strip() if thought_match else response
         try:
             action = self.parse_action(response)
-            thought = re.search(r'Thought:(.*?)Action', response, flags=re.DOTALL)
-            if thought:
-                thought = thought.group(1).strip()
-            else:
-                thought = response
-        except ValueError as e:
-            print("Failed to parse action from response", e)
+        except ValueError:
+            logger.warning("Failed to parse action from response")
             action = None
         
 
@@ -158,10 +163,10 @@ class PromptAgent:
         if len(self.history_messages) > self.max_memory_length*2+1:
             self.history_messages = [self.history_messages[0]] + self.history_messages[-self.max_memory_length*2:]
     
-    def parse_action(self, output: str) -> Action:
+    def parse_action(self, output: Optional[str]) -> Optional[Action]:
         """ Parse action from text """
-        if output is None or len(output) == 0:
-            pass
+        if not output:
+            return None
         action_string = ""
         patterns = [r'["\']?Action["\']?:? (.*?)Observation',r'["\']?Action["\']?:? (.*?)Thought', r'["\']?Action["\']?:? (.*?)$', r'^(.*?)Observation']
 
@@ -180,7 +185,7 @@ class PromptAgent:
                 output_action = action
                 break
         if output_action is None:
-            action_string = action_string.replace(r"\_", "_").replace("'''","```")
+            action_string = action_string.replace(r"\_", "_").replace("'''", "```")
             for action_cls in self._AVAILABLE_ACTION_CLASSES:
                 action = action_cls.parse_action_from_text(action_string)
                 if action is not None:
@@ -193,42 +198,39 @@ class PromptAgent:
     
     def run(self):
         assert self.env is not None, "Environment is not set."
-        result = ""
-        done = False
-        step_idx = 0
         obs = "You are in the folder now."
-        retry_count = 0
+        parse_failures = 0
+        last_action = None
+        last_observation = None
         total_cost = 0
-        while not done and step_idx < self.max_steps:
-
-            _, action, step_cost = self.predict(
-                obs
-            )
+        for step_idx in range(1, self.max_steps + 1):
+            _, action, step_cost = self.predict(obs)
             total_cost += step_cost
+            logger.info("Step %d: %s; total cost: %.2f", step_idx, action, total_cost)
             if action is None:
-                logger.info("Step %d: %s, estimated cost %.2f", step_idx + 1, type(action).__name__, total_cost)
-                logger.info("Failed to parse action from response, try again.")
-                retry_count += 1
-                if retry_count > 3:
+                parse_failures += 1
+                if (os.getenv("ELT_PILOT_EXPLICIT_FINISH") != "1"
+                        and parse_failures >= MAX_CONSECUTIVE_PARSE_FAILURES):
                     logger.info("Failed to parse action from response, stop.")
                     break
                 obs = "Failed to parse action from your response, make sure you provide a valid action."
-            else:
-                logger.info("Step %d: %s, estimated cost %.2f", step_idx + 1, type(action).__name__, total_cost)
+                continue
 
-                retry_count = 0
-                # One dispatch per model action. Polling the same sync again
-                # on a later turn is valid and still consumes a step.
-                obs, done = self.env.step(action)
-
+            parse_failures = 0
+            observation, done = self.env.step(action)
             if done:
-                if isinstance(action, Terminate):
-                    result = action.output
                 logger.info("The task is done.")
-                break
-            step_idx += 1
+                return True, action.output if isinstance(action, Terminate) else ""
 
-        return done, result
+            obs = observation
+            if action == last_action and observation == last_observation:
+                obs = (
+                    f"{observation}\n[The same action returned the same observation. "
+                    "If polling for progress, wait before polling again. Otherwise try a different action.]"
+                )
+            last_action, last_observation = action, observation
+
+        return False, ""
 
     def get_trajectory(self):
         trajectory = []

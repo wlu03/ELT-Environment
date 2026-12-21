@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,12 +20,16 @@ from elt_taskgen.runtime.airbyte import (
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import (
-    DbtReplayError, dbt_package_manifest, fresh_storage, local_dbt_package,
+    DbtReplayError, DbtReplayMemoryError, dbt_package_manifest, fresh_storage, local_dbt_package,
     offline_warehouse, registered_submission,
     reward, run_dbt, sandbox, settle_jobs, stage_submission, warehouse_rows,
 )
 from elt_environment.duckdb_target import duckdb_config
+from elt_environment.elt_bench_comparison import compare_csv
 from elt_environment.tasks import read_task
+
+
+ELT_BENCH_GRADER_VERSION = 3
 
 
 EXPORT_MARTS = """
@@ -114,32 +117,14 @@ def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output
         print(result.stderr, file=sys.stderr)
     result.check_returncode()
 
-    spec = importlib.util.spec_from_file_location("elt_bench_stage2", evaluation / "eva_stage2.py")
-    if spec is None or spec.loader is None:
-        raise ImportError("ELT-Bench Stage 2 evaluator is unavailable")
-    evaluator = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(evaluator)
-    sort_keys = evaluator.load_sort_keys(str(evaluation / "sort_key.json")).get(task, {})
-    read_csv = (getattr(evaluator, "read_comparison_csv", None)
-                or getattr(evaluator, "read_table_csv", None))
+    sort_keys = json.loads((evaluation / "sort_key.json").read_text()).get(task, {})
     tables = {}
     for index, path in enumerate(outputs):
         observed = output / f"{index}.csv"
         if not observed.is_file():
             tables[path.stem] = {"match": False, "status": "unreadable"}
             continue
-        keys = sort_keys.get(path.stem, [])
-        expected = read_csv(path) if read_csv else pd.read_csv(path, dtype=str)
-        actual = read_csv(observed) if read_csv else pd.read_csv(observed, dtype=str)
-        if hasattr(evaluator, "compare_frames"):
-            tables[path.stem] = evaluator.compare_frames(expected, actual, keys)
-        else:
-            # Older upstream checkouts expose only the individual steps.
-            tables[path.stem] = evaluator.check_corretness(
-                evaluator.sort_by_keys(expected, keys), evaluator.sort_by_keys(actual, keys)
-            )
-        # Release both sets of CSV buffers before reading the next mart.
-        del expected, actual
+        tables[path.stem] = compare_csv(path, observed, sort_keys.get(path.stem, []))
     return tables
 
 
@@ -241,17 +226,21 @@ def failed_attempts(client: AirbyteClient, job_id: int) -> list[dict]:
     return [item["attempt"] for item in job["attempts"] if item["attempt"]["status"] == "failed"]
 
 
+def sync_system_error(client: AirbyteClient, job_id: int) -> bool:
+    return any(
+        failure.get("failureType") == "system_error"
+        for item in failed_attempts(client, job_id)
+        for failure in (item.get("failureSummary") or {}).get("failures", [])
+    )
+
+
 def replay_rows(client: AirbyteClient, registered: list[str], connections: list[str], store: Path,
                 schema: str, counts: dict, *, sync_timeout: float = 1500) -> dict:
     for attempt in range(2):
         try:
             jobs = replay_connections(client, registered, connections, store, sync_timeout=sync_timeout)
         except AirbyteSyncFailure as error:
-            if attempt or not any(
-                failure.get("failureType") == "system_error"
-                for item in failed_attempts(client, error.job_id)
-                for failure in (item.get("failureSummary") or {}).get("failures", [])
-            ):
+            if attempt or not sync_system_error(client, error.job_id):
                 raise
             print(f"Airbyte replay job {error.job_id} hit a system error, retrying replay", file=sys.stderr)
             continue
@@ -265,6 +254,23 @@ def replay_rows(client: AirbyteClient, registered: list[str], connections: list[
             raise AirbyteError("Replayed row counts differed after an Airbyte job retried")
         print("Replayed row counts differed after an Airbyte job retried, replaying from an empty file",
               file=sys.stderr)
+
+
+def development_sync_statuses(client: AirbyteClient, receipt: Path, connections: list[str]) -> dict:
+    """Read only the sync jobs started through the scoped development gateway."""
+    latest = {}
+    wanted = set(connections)
+    for job, connection in json.loads(receipt.read_text()).items():
+        if connection in wanted:
+            job_id = int(job)
+            latest[connection] = max(latest.get(connection, job_id), job_id)
+    statuses = dict.fromkeys(connections, "not_started")
+    for connection, job_id in latest.items():
+        status = client.job_status(job_id)
+        statuses[connection] = (
+            "system_error" if status == "failed" and sync_system_error(client, job_id) else status
+        )
+    return statuses
 
 
 def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> dict:
@@ -288,13 +294,25 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
     if not connections:
         print(json.dumps({"stage": "el", "status": "no_replayable_connections"}), file=sys.stderr)
         return reward(False, 0.0)
+    statuses = development_sync_statuses(client, Path(runtime["development_receipt"]), connections)
+    print(json.dumps({"stage": "development_syncs", "statuses": statuses}), file=sys.stderr)
+    if "system_error" in statuses.values():
+        return {"label_valid": False, "reason_code": "airbyte_development_system_error"}
+    if any(status != "succeeded" for status in statuses.values()):
+        result = reward(False, 0.0)
+        result["metrics"]["el_incomplete_development_sync"] = 1.0
+        return result
 
     submission = temp / "submission"
     project = stage_submission(request["files"], submission)
+
+    def load_rows():
+        return replay_rows(client, sorted(registered), connections, store, config["schema"], counts,
+                           sync_timeout=runtime.get("sync_timeout_s", 1500))
+
     with airbyte_lease("elt-bench-grading.lock", store.parent):
         try:
-            actual = replay_rows(client, sorted(registered), connections, store, config["schema"], counts,
-                                 sync_timeout=runtime.get("sync_timeout_s", 1500))
+            actual = load_rows()
         except AirbyteSyncFailure as error:
             print(f"ELT-Bench Airbyte replay job {error.job_id} ended with {error.status}", file=sys.stderr)
             return {"label_valid": False, "reason_code": "airbyte_replay_incomplete"}
@@ -305,10 +323,26 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
             install_packages = prepare_dbt_packages(submission, project, dbt_utils)
             timeout = runtime.get("dbt_timeout_s", 240)
             memory_gb = 5 if sum(counts.values()) >= 50_000_000 else 2
-            with offline_warehouse(store) as database:
-                run_dbt(database, submission, project, "elt_bench",
-                        install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
-                tables = compare_marts(database, evaluation, gold, task_id, temp / "marts", timeout=timeout)
+            def transform(limit_gb):
+                with offline_warehouse(store) as database:
+                    run_dbt(database, submission, project, "elt_bench",
+                            install_packages=install_packages, timeout=timeout, memory_gb=limit_gb)
+                    return compare_marts(database, evaluation, gold, task_id, temp / "marts", timeout=timeout)
+
+            try:
+                tables = transform(memory_gb)
+            except DbtReplayMemoryError:
+                if memory_gb >= 5:
+                    raise
+                # Wide inputs can exceed the small-task cap. Never reuse partial marts,
+                # incremental state or a failed replay's raw tables for the second run.
+                print("DuckDB ran out of memory. Retrying from a clean load at 5 GiB.", file=sys.stderr)
+                try:
+                    if load_rows() != counts:
+                        raise DbtReplayError("clean retry did not reproduce the source counts")
+                except AirbyteSyncFailure as error:
+                    raise DbtReplayError("clean retry could not reload the source tables") from error
+                tables = transform(5)
             print(json.dumps({"stage": "t", "marts": tables}), file=sys.stderr)
         elif el:
             print(json.dumps({"stage": "t", "status": "missing_unique_project"}), file=sys.stderr)

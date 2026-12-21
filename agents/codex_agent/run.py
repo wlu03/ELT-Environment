@@ -17,7 +17,7 @@ every database it:
      ``docker exec`` into the per-task container, so the agent only sees
      paths under ``/workspace`` and only its own container's filesystem.
      The host process owns the LLM call but never executes agent-issued
-     work itself.
+     work itself. A separate submit tool records the final outcome.
   4. Streams the run, captures the trajectory, and writes
      ``codex/result.json`` plus ``codex/stats.json`` with the transcript,
      turn count, token usage, and final status.
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import datetime
 import json
 import logging
@@ -38,6 +39,8 @@ import posixpath
 import shlex
 import subprocess
 import sys
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,7 @@ from agents import (
     ApplyPatchOperation,
     ApplyPatchResult,
     ApplyPatchTool,
+    MaxTurnsExceeded,
     ModelSettings,
     Runner,
     ShellCallOutcome,
@@ -53,7 +57,10 @@ from agents import (
     ShellCommandRequest,
     ShellResult,
     ShellTool,
+    StopAtTools,
+    Usage,
     apply_diff,
+    function_tool,
 )
 
 AGENTS_DIR = Path(__file__).resolve().parents[1]
@@ -68,6 +75,7 @@ from common.attempts import (  # noqa: E402
 )
 from common import (  # noqa: E402
     DestinationPreparationError,
+    Submission,
     adapt_prompt,
     destination_choices,
     CLOUD_TASK as TASK_INSTRUCTION,
@@ -107,6 +115,9 @@ NETWORK_NAME = "elt-docker_elt_network"
 CONTAINER_WORKDIR = "/workspace"
 DEFAULT_BASH_TIMEOUT_SEC = 600
 FILE_IO_TIMEOUT_SEC = 120
+MAX_SHELL_OUTPUT_CHARS = 16_000
+SHELL_TIMEOUT_GRACE_SEC = 0.25
+_SHELL_OUTPUT_OMITTED = "\n[... shell output shortened ...]\n"
 
 SYSTEM_PROMPT_TEMPLATE = """Your working directory is /workspace. Use shell for commands and apply_patch
 for file edits. Wait for each tool result."""
@@ -136,6 +147,7 @@ def ensure_container(container_name: str, mnt_dir: Path) -> None:
         "--network", NETWORK_NAME,
         "-v", f"{mnt_abs}:{CONTAINER_WORKDIR}",
         "-w", CONTAINER_WORKDIR,
+        "-e", "DBT_LOG_PATH=/tmp/elt-dbt-logs",
         IMAGE_NAME,
         "sleep", "infinity",
     ])
@@ -145,14 +157,61 @@ def stop_container(container_name: str) -> None:
     _run(["docker", "rm", "-f", container_name], check=False)
 
 
+@dataclass
+class _ShellCapture:
+    head: str = ""
+    tail: str = ""
+    length: int = 0
+
+    def add(self, text: str, limit: int) -> None:
+        self.length += len(text)
+        if limit:
+            self.head += text[:max(0, limit - len(self.head))]
+            self.tail = (self.tail + text)[-limit:]
+
+    def preview(self, limit: int) -> str:
+        if self.length <= limit:
+            return self.head
+        if limit <= len(_SHELL_OUTPUT_OMITTED) + 1:
+            return self.tail[-limit:] if limit else ""
+        keep = limit - len(_SHELL_OUTPUT_OMITTED)
+        prefix = keep // 2
+        return self.head[:prefix] + _SHELL_OUTPUT_OMITTED + self.tail[-(keep - prefix):]
+
+
+async def _capture_shell_stream(stream: asyncio.StreamReader, limit: int) -> _ShellCapture:
+    capture = _ShellCapture()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    while chunk := await stream.read(8192):
+        capture.add(decoder.decode(chunk), limit)
+    capture.add(decoder.decode(b"", final=True), limit)
+    return capture
+
+
+async def _capture_shell_output(proc: asyncio.subprocess.Process, limit: int) -> tuple[str, str]:
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout, stderr = await asyncio.gather(
+        _capture_shell_stream(proc.stdout, limit), _capture_shell_stream(proc.stderr, limit)
+    )
+    await proc.wait()
+    # Reserve room for diagnostics even when stdout alone would fill the response.
+    stderr_room = min(stderr.length, max(1, limit // 2)) if limit else 0
+    stdout_room = min(stdout.length, limit - stderr_room)
+    return stdout.preview(stdout_room), stderr.preview(limit - stdout_room)
+
+
 async def _docker_exec(
     container_name: str,
     argv: list[str],
     *,
     stdin_data: str | None = None,
-    timeout_sec: int = DEFAULT_BASH_TIMEOUT_SEC,
+    timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
+    output_limit: int | None = None,
 ) -> tuple[int, str, str]:
     """Run `argv` inside `container_name` via `docker exec`. Returns (rc, stdout, stderr)."""
+    if output_limit is not None and stdin_data is not None:
+        raise ValueError("bounded shell capture does not support stdin")
+    deadline = asyncio.get_running_loop().time() + timeout_sec
     flags = ["-w", CONTAINER_WORKDIR]
     if stdin_data is not None:
         flags.append("-i")
@@ -162,20 +221,25 @@ async def _docker_exec(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    try:
-        out_b, err_b = await asyncio.wait_for(
-            proc.communicate(stdin_data.encode("utf-8") if stdin_data is not None else None),
-            timeout=timeout_sec,
+    async def read_output() -> tuple[str, str]:
+        if output_limit is not None:
+            return await _capture_shell_output(proc, output_limit)
+        out, err = await proc.communicate(
+            stdin_data.encode("utf-8") if stdin_data is not None else None
         )
-    except asyncio.TimeoutError:
-        proc.kill()
+        return out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
+
+    try:
+        out, err = await asyncio.wait_for(
+            read_output(), timeout=max(0, deadline - asyncio.get_running_loop().time())
+        )
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
         await proc.communicate()
         raise
-    return (
-        proc.returncode if proc.returncode is not None else -1,
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
-    )
+    return proc.returncode if proc.returncode is not None else -1, out, err
 
 
 # ---------- Codex-native tools (closed over the per-task container) ----------
@@ -199,25 +263,41 @@ def make_shell_tool(container_name: str) -> ShellTool:
     async def executor(req: ShellCommandRequest) -> ShellResult:
         action = req.data.action
         commands = list(action.commands)
-        timeout_sec = (
-            DEFAULT_BASH_TIMEOUT_SEC
-            if not action.timeout_ms
-            else max(1, int(action.timeout_ms / 1000))
+        timeout_sec = min(
+            DEFAULT_BASH_TIMEOUT_SEC,
+            max(0.001, action.timeout_ms / 1000) if action.timeout_ms else DEFAULT_BASH_TIMEOUT_SEC,
         )
+        output_limit = (
+            MAX_SHELL_OUTPUT_CHARS if action.max_output_length is None
+            else min(MAX_SHELL_OUTPUT_CHARS, max(0, action.max_output_length))
+        )
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + timeout_sec
         outputs: list[ShellCommandOutput] = []
-        for cmd in commands:
+        share, extra = divmod(output_limit, max(1, len(commands)))
+        for index, cmd in enumerate(commands):
+            limit = share + int(index < extra)
             try:
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
                 rc, out, err = await _docker_exec(
                     container_name,
-                    ["bash", "-lc", cmd],
-                    timeout_sec=timeout_sec,
+                    # Killing the docker client alone can leave a command running in
+                    # the container. Set an in-container backstop slightly later.
+                    [
+                        "timeout", "--kill-after=1s",
+                        f"{remaining + SHELL_TIMEOUT_GRACE_SEC:.3f}s", "bash", "-lc", cmd,
+                    ],
+                    timeout_sec=remaining,
+                    output_limit=limit,
                 )
             except asyncio.TimeoutError:
                 outputs.append(
                     ShellCommandOutput(
                         command=cmd,
                         stdout="",
-                        stderr=f"TIMEOUT after {timeout_sec}s",
+                        stderr=f"TIMEOUT: shell call exceeded {timeout_sec:g}s"[:limit],
                         outcome=ShellCallOutcome(type="timeout"),
                     )
                 )
@@ -231,7 +311,7 @@ def make_shell_tool(container_name: str) -> ShellTool:
                     outcome=ShellCallOutcome(type="exit", exit_code=rc),
                 )
             )
-        return ShellResult(output=outputs, max_output_length=action.max_output_length)
+        return ShellResult(output=outputs, max_output_length=output_limit)
 
     return ShellTool(executor=executor, environment={"type": "local"})
 
@@ -342,6 +422,8 @@ class TrajectoryRecorder:
         self.usage: dict[str, Any] | None = None
         self.is_error: bool = False
         self.final_text: str = ""
+        self.submission = Submission("submit")
+        self.combined_usage = Usage()
 
     @staticmethod
     def _safe_dump(obj: Any) -> Any:
@@ -463,6 +545,8 @@ class TrajectoryRecorder:
             usage_obj = None
         if usage_obj is None:
             return
+        self.combined_usage.add(usage_obj)
+        usage_obj = self.combined_usage
         snapshot: dict[str, Any] = {}
         for field in (
             "requests",
@@ -484,6 +568,56 @@ class TrajectoryRecorder:
 
 
 # ---------- the main loop ----------
+
+def build_agent(name, system_prompt, model, container_name, recorder):
+    @function_tool
+    def submit(message: str) -> str:
+        """Finish this task with a brief report of verified work or a blocker."""
+        recorder.submission.message = message
+        return message
+
+    return Agent(
+        name=name,
+        instructions=system_prompt,
+        tools=[*build_tools(container_name), submit],
+        tool_use_behavior=StopAtTools(stop_at_tool_names=["submit"]),
+        model=model,
+        model_settings=ModelSettings(),
+    )
+
+
+async def run_until_submitted(agent, recorder: TrajectoryRecorder, prompt: str, max_turns: int) -> None:
+    history = prompt
+    remaining = max_turns
+    while remaining > 0:
+        result = Runner.run_streamed(agent, input=history, max_turns=remaining)
+        progressed = False
+        try:
+            async for event in result.stream_events():
+                if event.type == "run_item_stream_event":
+                    item = event.item
+                    if item.type == "tool_call_output_item" and recorder._attr(item.raw_item, "type") in {
+                        "shell_call_output", "apply_patch_call_output",
+                    }:
+                        progressed = True
+                    recorder.record_run_item(item)
+        except MaxTurnsExceeded:
+            return
+        finally:
+            recorder.finalize_usage(result)
+        if recorder.submission.message is not None:
+            recorder.final_text = recorder.submission.message
+            return
+        remaining -= max(1, len(result.raw_responses))
+        if remaining <= 0:
+            return
+        follow_up = recorder.submission.follow_up(progressed=progressed)
+        if not follow_up:
+            return
+        # Preserve native shell/patch calls and outputs, including the original IDs.
+        history = [*result.to_input_list(), {"role": "user", "content": follow_up}]
+        recorder.turns.append({"type": "continuation", "text": follow_up})
+
 
 async def run_task(
     db: str,
@@ -563,46 +697,16 @@ async def _run_task_body(
 
     system_prompt = SYSTEM_PROMPT_TEMPLATE
 
-    tools = build_tools(container_name)
-
-    agent = Agent(
-        name=f"codex-{db}",
-        instructions=system_prompt,
-        tools=tools,
-        model=model,
-        model_settings=ModelSettings(),
-    )
-
     recorder = TrajectoryRecorder()
+    agent = build_agent(f"codex-{db}", system_prompt, model, container_name, recorder)
     prompt = adapt_prompt(TASK_INSTRUCTION, destination)
 
-    run_result: Any = None
     try:
-        run_result = Runner.run_streamed(agent, input=prompt, max_turns=max_turns)
-        async for event in run_result.stream_events():
-            etype = getattr(event, "type", "")
-            if etype == "run_item_stream_event":
-                try:
-                    recorder.record_run_item(event.item)
-                except Exception:
-                    logger.exception("recorder failed for item %r", event.item)
-            elif etype == "agent_updated_stream_event":
-                new_agent = getattr(event, "new_agent", None)
-                logger.debug("agent updated: %r", new_agent)
-            # raw_response_event tokens are noisy; ignore.
+        await run_until_submitted(agent, recorder, prompt, max_turns)
     except Exception as e:
         logger.exception("Codex session raised: %s", e)
         recorder.record_error(e)
     finally:
-        if run_result is not None:
-            try:
-                recorder.finalize_usage(run_result)
-            except Exception:
-                logger.exception("failed to read run usage")
-            if not recorder.final_text:
-                final = getattr(run_result, "final_output", None)
-                if final:
-                    recorder.final_text = str(final)
         stop_container(container_name)
 
     # Persist result.
@@ -611,7 +715,7 @@ async def _run_task_body(
         "instance_id": instance_id,
         "db": db,
         "model": model,
-        "finished": not recorder.is_error,
+        **recorder.submission.result(error=recorder.is_error),
         "num_turns": recorder.num_turns,
         "total_cost_usd": recorder.total_cost_usd,
         "usage": recorder.usage,

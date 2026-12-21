@@ -10,14 +10,14 @@ task inputs and scoped development services.
 
 | Workload | Launcher | Solver choices | Feedback |
 | --- | --- | --- | --- |
-| 100 published ELT-Bench tasks on DuckDB | `runtime/elt_bench_evaluation.py` | All eight below | Standard |
-| Generated full-pipeline tasks on DuckDB | `runtime/duckdb_evaluation.py` | All eight below | Standard or `--agent-feedback` |
+| 100 published ELT-Bench tasks on DuckDB | `runtime/elt_bench_evaluation.py` | All 11 below | Standard |
+| Generated full-pipeline tasks on DuckDB | `runtime/duckdb_evaluation.py` | All 11 below | Standard or `--agent-feedback` |
 | Native cloud warehouses | [Cloud runners](../agents/README.md#cloud-runners) in this repository | Codex SDK, Claude, OpenHands, SWE | Separate cloud setup and evaluator |
 
 Run the commands below from `ELT-Environment/`. Keep the sibling ELT-taskgen
 and ELT-Bench trees available. Use the Environment interpreter for
 both DuckDB launchers and the coordinator. The worker interpreters depend
-on the client as shown below. A DuckDB run needs no Snowflake SDK.
+on the client as shown below. Spider also imports its Snowflake client on DuckDB runs.
 Check the [installation and image instructions](../README.md#duckdb-development-target)
 and the [tested benchmark revision, task patch and Airbyte requirements](../README.md#inkling-on-elt-bench).
 The historical snapshot is sufficient for DuckDB. Standalone cloud runs
@@ -28,10 +28,13 @@ require a separate compatible installation.
 | `swe` (default) | `elt-swe-duckdb` | `../elt_agent_eval_run/agentvenv/bin/python` with SWE-agent and SWE-ReX |
 | `claude` | `elt-claude-duckdb` | Same path with the Claude Agent SDK |
 | `openhands` | `elt-openhands-duckdb:1.66.0` | [OpenHands 1.66.0](../agents/openhands/README.md#setup) in `.state/openhands-1.66.0` |
+| `codex` | `elt-swe-duckdb` | Worker with the OpenAI Agents SDK |
+| `spider` | `elt-swe-duckdb` | Worker with Spider dependencies and the Snowflake connector |
+| `minimax-code` | [`elt-minimax-code-duckdb:0.8.5`](../agents/harnesses/README.md#build-and-verify) | Coordinator with the client installed in the image |
 | `pi`, `mini-swe`, `opencode`, `codex-cli`, `deep-agents` | [`elt-duckdb-shortlist:20261208`](../agents/harnesses/README.md#build-and-verify) | Coordinator and clients installed in the image |
 
-The Codex CLI and the cloud Codex SDK runner use different backends. Select
-`codex-cli` for DuckDB. Select the model separately with `--model`.
+Select `codex-cli` for the CLI or `codex` for the Agents SDK. Use
+`--agent-python` to select the worker interpreter and `--model` for the model.
 Keep the task roster, model, renderer, turn and token budgets, image
 versions, feedback mode and retry policy fixed for comparative runs.
 Record the revision of each checkout and the installed images with the run.

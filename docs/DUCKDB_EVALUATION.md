@@ -5,12 +5,15 @@
 Run these commands from `ELT-Environment/` after the
 [coordinator setup](../README.md#setup). Keep `ELT-Bench/` and `ELT-taskgen/`
 beside it. Use the coordinator's Python interpreter for both DuckDB launchers.
-The [agent setup guide](AGENT_STARTUP.md#choose-the-run) lists the eight
+The [agent setup guide](AGENT_STARTUP.md#choose-the-run) lists the 11
 clients and their worker environments.
 
 Start the local Airbyte control plane and build the base `elt-swe` image
 using the [agent setup](../agents/README.md#cloud-runners). The DuckDB image
 provides the Terraform mirror for the other clients.
+
+For parallel pilot runs, [check the worker graders](worker-graders/README.md).
+Each worker can reuse a dedicated Airbyte instance between tasks.
 
 ```bash
 docker build -t elt-swe-duckdb \
@@ -28,7 +31,7 @@ docker build -t elt-claude-duckdb -f agents/claude_agent/elt-swe-claude/DuckDB.D
 ```
 
 For OpenHands, build the [1.66.0 worker and versioned images](../agents/openhands/README.md#setup).
-For Pi, mini-SWE, OpenCode, Codex CLI and Deep Agents, follow the
+For Pi, mini-SWE, OpenCode, Codex CLI, Deep Agents and MiniMax Code, follow the
 [shared image setup](../agents/harnesses/README.md#build-and-verify).
 
 Use the patched DuckDB destination for sources that emit global checkpoints,
@@ -62,7 +65,7 @@ docker save "$tag" | docker exec -i airbyte-abctl-control-plane ctr -n k8s.io im
 checkout using the selected agent harness and Inkling model on Tinker. It
 preserves the checked-out data models and schemas. The grader replays the
 submitted Airbyte connections into a fresh DuckDB file, checks the upstream
-Stage 1 counts, runs dbt, and uses the upstream Stage 2 comparator with the
+Stage 1 counts, runs dbt, and uses the [versioned mart comparator](../src/elt_environment/elt_bench_comparison.py) with the
 v5 Snowflake reference CSVs. The harness reward averages Stage 1 pass and the
 fraction of matching marts. A full solve requires all of the original checks
 to pass on the published source data.
@@ -80,7 +83,7 @@ git -C ../ELT-Bench apply --unidiff-zero "$PWD/docs/elt-bench-study-inputs.patch
 ```
 
 Skip this step on an already prepared checkout. This setup supplies the
-DuckDB task inputs and the original Stage 2 evaluator. It does not provision
+DuckDB task inputs and sort keys for the Stage 2 comparison. It does not provision
 a live cloud installation.
 
 The default assets directory is `.state/elt-bench-100/assets`. It contains

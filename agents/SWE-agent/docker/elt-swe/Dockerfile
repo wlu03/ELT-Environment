@@ -36,7 +36,6 @@ RUN pip install \
 
 RUN apt-get update && apt-get install -y \
     gnupg \
-    software-properties-common \
     wget \
     lsb-release
 

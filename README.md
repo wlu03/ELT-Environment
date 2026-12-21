@@ -15,8 +15,10 @@ them in a fresh warehouse, and train on multi-turn trajectories.
 
 ### DuckDB development target
 
-The DuckDB launchers support `swe` (default), `openhands`, `claude`, `pi`,
-`mini-swe`, `opencode`, `codex-cli` and `deep-agents`. Follow the
+Both DuckDB launchers support 11 harnesses. The original five are `swe`
+(default), `openhands`, `claude`, `codex` and `spider`. The
+[additional six](agents/harnesses/README.md) are `pi`, `mini-swe`, `opencode`,
+`codex-cli`, `deep-agents` and `minimax-code`. Follow the
 [DuckDB evaluation guide](docs/DUCKDB_EVALUATION.md) for local Airbyte,
 solver images, generated bundles and replay.
 
@@ -37,9 +39,15 @@ PYTHONPATH="$PWD/.state/inkling-mini-evaluation/tinker" .venv/bin/python \
   --task-id trains --output .state/trains
 ```
 
-Each attempt gets a fresh workspace. The grader replays the submitted
-pipeline and scores extraction/load and dbt outputs separately.
-Infrastructure failures remain unscored.
+Each attempt gets a fresh development workspace. The grader replays the
+submitted pipeline against hidden data and scores extraction/load and dbt
+marts separately. Infrastructure failures leave the attempt unscored.
+
+## Parallel pilot grading
+
+[Check the worker graders](docs/worker-graders/README.md) to use one Airbyte
+instance per worker. The shared grader remains the default. Start a fresh
+pilot directory when changing grading modes.
 
 ## Probe and train
 
@@ -68,7 +76,7 @@ See the [comparison rules](docs/AGENT_STARTUP.md#keep-comparisons-interpretable)
 
 Use the [original ELT-Bench control](https://github.com/wlu03/ELT-Environment/tree/harness-tax/original-elt-bench)
 and [fixed-and-new branch](https://github.com/wlu03/ELT-Environment/tree/harness-tax/fixed-and-new)
-for the harness-tax study. The [paired evaluation protocol](https://github.com/wlu03/ELT-Environment/blob/harness-tax/fixed-and-new/docs/harness-tax.md)
+for the harness-tax study. The [paired evaluation protocol](docs/harness-tax.md)
 holds the tasks, model, and grader constant across arms.
 
 ## Verification

@@ -1,7 +1,7 @@
 # Agent runners
 
 For a DuckDB task, start with the [operator guide](../docs/AGENT_STARTUP.md).
-It lists all eight clients, worker interpreters, image tags and checks.
+It lists all 11 clients, worker interpreters, image tags and checks.
 The two runtime launchers select the DuckDB instructions automatically.
 The shared [workspace reference](../src/elt_environment/duckdb_start.md)
 is installed in `/workspace/documentation/`. Keep this operator README

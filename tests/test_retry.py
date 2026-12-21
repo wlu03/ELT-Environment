@@ -13,7 +13,13 @@ import tinker
 from tinker_cookbook.completers import StopCondition, TokenCompleter, TokensWithLogprobs
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, StepResult
 
-from elt_environment.env import EltDataset, GroupRetryExhausted, RetryWholeGroup, run_grader
+from elt_environment.env import (
+    EltDataset,
+    GroupRetryExhausted,
+    RetryWholeGroup,
+    SessionPolicy,
+    run_grader,
+)
 from elt_environment.outcomes import DiscardGroupSignal, ValidReward
 from elt_environment.tasks import TaskRef
 
@@ -63,6 +69,22 @@ class ScriptedBuilder(EnvGroupBuilder):
 
 def _run(strategy: RetryWholeGroup, builder: ScriptedBuilder):
     return asyncio.run(strategy.execute(builder, ScriptedPolicy()))
+
+
+class SessionPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_provider_stall_is_unscored_and_does_not_extend_the_attempt(self):
+        session = mock.Mock()
+        session.remaining_seconds.side_effect = [0.02, -1]
+        async def stall(*args):
+            await asyncio.Event().wait()
+
+        sample = mock.AsyncMock(side_effect=stall)
+        policy = SessionPolicy(sample, session)
+        with self.assertRaisesRegex(DiscardGroupSignal, "model_sampling_timeout"):
+            await policy(None, [])
+        with self.assertRaisesRegex(DiscardGroupSignal, "agent_wall_timeout"):
+            await policy(None, [])
+        sample.assert_awaited_once()
 
 
 class RetryWholeGroupTests(unittest.TestCase):

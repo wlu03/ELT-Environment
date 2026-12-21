@@ -20,7 +20,7 @@ import yaml
 
 from elt_bench_bson import UseJSON, encode_documents
 from elt_bench_postgres import prepare_postgres
-from elt_taskgen.runtime.source_server import validate_packed_index, write_rest_pages
+from elt_taskgen.runtime import source_server
 
 
 def read_yaml(path: Path):
@@ -271,7 +271,20 @@ def write_records(csv_file, output: Path, *, for_mongo: bool = False, stringify_
                     _write_documents(frame, handle, page_size, stringify_loyalty)
                     del frame
         else:
-            write_rest_pages(output.parent, _rest_batches(frames, page_size))
+            batches = _rest_batches(frames, page_size)
+            if hasattr(source_server, "write_rest_pages"):
+                source_server.write_rest_pages(output.parent, batches)
+            else:
+                # The pilot's original source server reads JSON pages by filename.
+                directory = output.parent
+                directory.mkdir(parents=True, exist_ok=True)
+                names, count = [], 0
+                for index, (size, data) in enumerate(batches):
+                    name = f"page-{index}.json"
+                    (directory / name).write_bytes(b'{"data":' + data + b'}')
+                    names.append(name)
+                    count += size
+                (directory / "index.json").write_text(json.dumps({"pages": names, "row_count": count}))
 
     if getattr(csv_file, "seekable", lambda: False)():
         start = csv_file.tell()
@@ -521,6 +534,8 @@ def _write_documents(frame, handle, page_size, stringify_loyalty):
 def stage_rest(api: ZipFile, member: str, directory: Path, page_size: int,
                cache: Path | None = None) -> None:
     """Optionally reuse packed pages between attempts, never between different inputs."""
+    if cache is not None and not hasattr(source_server, "validate_packed_index"):
+        raise ValueError("--rest-cache requires a taskgen source server with packed pages")
     if cache is None:
         with api.open(member) as data:
             write_records(data, directory / "page.json", page_size=page_size)
@@ -548,7 +563,7 @@ def stage_rest(api: ZipFile, member: str, directory: Path, page_size: int,
                 if info.compress_type != ZIP_STORED or info.flag_bits & 1:
                     raise BadZipFile("unexpected cache member format")
             index = stored.read("index.json")
-            pages = validate_packed_index(json.loads(index))
+            pages = source_server.validate_packed_index(json.loads(index))
             if len(stored.infolist()) != len(pages) + 1:
                 raise BadZipFile("unexpected cache inventory")
             for number, entry in enumerate(pages, start=1):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass
 import fcntl
@@ -33,8 +34,11 @@ from elt_environment.agent_startup import (
 from elt_environment.agent_worker import DUCKDB_AGENTS
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import settle_jobs
+from elt_environment.grader_worker import current_worker
+from elt_environment.elt_bench_grader import (
+    DBT_UTILS_PATH, ELT_BENCH_GRADER_VERSION, copy_dbt_utils, mart_queries,
+)
 from elt_environment.duckdb_guide import stage_published_references
-from elt_environment.elt_bench_grader import DBT_UTILS_PATH, copy_dbt_utils, mart_queries
 from elt_environment.source_services import configure_mongo, tune_healthchecks
 from elt_taskgen.destinations import SOURCE_CONNECTOR_CONTRACTS
 from elt_taskgen.export.eltbench import write_airbyte_task_entrypoints
@@ -47,7 +51,8 @@ from elt_taskgen.runtime.source_environment import SourceEnvironment, _compose_d
 
 BENCH = ENVIRONMENT.parent / "ELT-Bench"
 STATE = ENVIRONMENT / ".state/elt-bench-100"
-AIRBYTE = "airbyte-abctl-control-plane"
+WORKER = current_worker()
+AIRBYTE = WORKER.node if WORKER else "airbyte-abctl-control-plane"
 DUCKDB_IMAGE_TAG = "0.6.0-state-alias-bounded-v4"
 FAST_DUCKDB_IMAGE_TAG = "0.6.0-state-alias-bounded-v5"
 
@@ -206,7 +211,7 @@ def register_sources(api, workspace, config, rest, *, large_load=False):
         response = api.request("POST", "../../v1/source_definitions/create_custom", {
             "workspaceId": workspace,
             "sourceDefinition": {
-                "name": "ELT-Bench File", "dockerRepository": "ghcr.io/wlu03/elt-taskgen-source-file",
+                "name": "ELT-Bench File", "dockerRepository": os.getenv("ELT_PILOT_FILE", "ghcr.io/wlu03/elt-taskgen-source-file"),
                 "dockerImageTag": "0.6.0-ca-temporal1",
                 "documentationUrl": "https://docs.airbyte.com/integrations/sources/file",
             },
@@ -245,7 +250,7 @@ def stage_task(task, release, inputs, config):
 
 
 def run_task(task, database, database_names, api_archive, client, credentials, url, output, smoke,
-             bench_runtime, row_count, label, agent="swe", *, rest_cache=None,
+             bench_runtime, row_count, label, agent="swe", agent_python=None, *, rest_cache=None,
              binary_mongo=True, mongo_cache=None, bulk_postgres=True,
              duckdb_image_tag=DUCKDB_IMAGE_TAG):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -261,7 +266,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             bulk_postgres=bulk_postgres,
         )
         source, network = prepare_sources(root, release, config, manifest, task.name, bench_runtime)
-        shared = read(TASKGEN / "secrets/airbyte-gateway.json")
+        shared = read(WORKER.gateway_credentials if WORKER else TASKGEN / "secrets/airbyte-gateway.json")
         scoped = BasicCredential("airbyte", secrets.token_urlsafe(32))
         relay = source.project + "-relay"
         server = gateway = None
@@ -278,12 +283,17 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             installed = stage_task(task, release, inputs, config)
             hosts = set(bench_runtime.hosts.values())
             hosts.update(entry["bucket"] for entry in manifest["tables"].values() if "bucket" in entry)
+            development_receipt = root / "development-syncs.json"
             gateway = DuckDBGateway(
                 scoped, shared, workspace, {"sources": sources, "destinations": {definition}},
                 hosts, "main", local_root=bench_runtime.storage,
                 airbyte_directory=bench_runtime.airbyte_directory,
+                development_receipt=development_receipt,
             )
-            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gateway))
+            if WORKER:
+                # The pinned GatewayBridge defaults to port 8006. Route before serving any requests.
+                gateway._host, gateway._port = "127.0.0.1", WORKER.gateway_port
+            server = ThreadingHTTPServer((os.getenv("ELT_PILOT_BRIDGE","127.0.0.1"), 0), make_handler(gateway))
             Thread(target=server.serve_forever, daemon=True).start()
             verify_airbyte_gateway(server, scoped, workspace)
             source.start()
@@ -301,6 +311,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                 "definition_id": definition, "airbyte_url": url,
                 "airbyte_credentials_file": str(credentials), "local_root": str(bench_runtime.storage),
                 "airbyte_directory": bench_runtime.airbyte_directory,
+                "development_receipt": str(development_receipt),
                 "evaluation": str(task.bench / "evaluation"),
                 "gold": str(task.gold),
                 "sync_timeout_s": sync_timeout,
@@ -312,9 +323,13 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             result = run_probe(release=release, inputs=inputs, output=output, network=network,
                                port=port, runtime=runtime, label=label, local_root=bench_runtime.storage,
                                grader="elt_environment.elt_bench_grader", agent=agent,
-                               agent_timeout_s=max(7200, sync_timeout + 900),
+                               agent_python=agent_python,
+                               agent_timeout_s=7200 if os.getenv("ELT_PILOT_TRACE") else max(7200, sync_timeout + 900),
                                grader_deadline_s=max(7200, 2 * sync_timeout + 1800))
-            return discard_gateway_failure(output, task.name, result, gateway)
+            result = discard_gateway_failure(output, task.name, result, gateway)
+            result["elt_bench_grader_version"] = ELT_BENCH_GRADER_VERSION
+            write(output / "summary.json", result)
+            return result
         finally:
             try:
                 if server:
@@ -329,7 +344,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             finally:
                 try:
                     subprocess.run(["docker", "rm", "-f", relay], capture_output=True, timeout=25)
-                    source.stop()
+                    source.stop(airbyte_container=AIRBYTE)
                 finally:
                     client.delete_workspace(workspace)
 
@@ -354,7 +369,8 @@ def write_report(output, roster, failures, status, label, agent="swe"):
         path = output / label / task / "summary.json"
         if path.is_file():
             result = read(path)
-            if not result["groups_discarded"]:
+            if (not result["groups_discarded"] and result.get("agent") == agent
+                    and result.get("elt_bench_grader_version") == ELT_BENCH_GRADER_VERSION):
                 check_saved_score(path, result, startup)
                 scores[task] = result["mean_reward"]
     if len(scores) == len(roster):
@@ -363,6 +379,7 @@ def write_report(output, roster, failures, status, label, agent="swe"):
         status = "incomplete"
     write(output / "suite_summary.json", {
         "benchmark": "ELT-Bench++", "backend": "duckdb", "model": MODELS[label][0], "agent": agent,
+        "elt_bench_grader_version": ELT_BENCH_GRADER_VERSION,
         "agent_startup": startup,
         "status": status, **suite_statistics(roster, scores),
         "scores": scores, "unscored": {task: reason for task, reason in failures.items() if task not in scores},
@@ -387,6 +404,7 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--model", choices=("inkling", "inkling-mini"), default="inkling")
     parser.add_argument("--agent", choices=DUCKDB_AGENTS, default="swe")
+    parser.add_argument("--agent-python", type=Path, help="Python interpreter for the selected agent worker.")
     parser.add_argument("--runtime-namespace", help="Use a separate Docker and DuckDB namespace.")
     parser.add_argument("--parallel-with-generated", action="store_true",
                         help="Run beside the generated suite using an isolated runtime namespace.")
@@ -440,16 +458,25 @@ def main():
         print(f"Validated upstream assets for {len(tasks)} of {len(roster)} tasks", flush=True)
         if args.check:
             return
+        # Reject an older suite before report() could overwrite its scoreboard.
+        previous = output / "suite_summary.json"
+        if not args.smoke and previous.is_file():
+            saved = read(previous)
+            if (saved.get("elt_bench_grader_version") != ELT_BENCH_GRADER_VERSION
+                    or saved.get("agent") != args.agent or saved.get("model") != model):
+                parser.error("The saved suite uses another grader, agent or model. Use a fresh --output.")
         if not args.smoke and not inkling_tokenizer_ready(model):
             parser.error(f"{model} requires Cookbook support for the H200k tokenizer.")
-        url = environment_variables()["AIRBYTE_HARNESS_URL"]
-        credentials = TASKGEN / "secrets/airbyte-base.json"
+        url = WORKER.api if WORKER else environment_variables()["AIRBYTE_HARNESS_URL"]
+        credentials = WORKER.credentials if WORKER else TASKGEN / "secrets/airbyte-base.json"
         creds = read(credentials)
         client = ReplayAirbyteClient(url, token_provider=access_token_provider(
             url, creds["client_id"], creds["client_secret"],
         ), timeout=100)
         bench_runtime.storage.mkdir(mode=0o711, exist_ok=True)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.getenv("ELT_PILOT_TRACE") and args.runtime_namespace:
+            bench_runtime.storage.chmod(0o711)
         failures = {}
         suite_lock_mode = fcntl.LOCK_SH if args.lane is not None else fcntl.LOCK_EX
         lane_lock_name = ".serial.lock" if args.lane is None else f".lane-{args.lane}.lock"
@@ -467,19 +494,21 @@ def main():
                 if summary.is_file():
                     saved = read(summary)
                     if not saved["groups_discarded"]:
+                        if saved.get("elt_bench_grader_version") != ELT_BENCH_GRADER_VERSION:
+                            parser.error(f"{summary} uses an older grader; use a separate --output")
                         check_saved_score(summary, saved, startup_identity(args.agent))
                         print(f"{task.name}: reusing saved score", flush=True)
                         continue
                 operation = f"{args.agent} smoke test" if args.smoke else model
                 print(f"Starting {operation} on ELT-Bench task {task.name}", flush=True)
-                for attempt in range(2 if not args.smoke else 1):
+                for attempt in range(2 if not args.smoke and not os.getenv("ELT_PILOT_TRACE") else 1):
                     try:
                         parallel = args.lane is not None or args.parallel_with_generated
                         with (nullcontext() if parallel else airbyte_lease("airbyte-attempt.lock")):
                             result = run_task(task, database, database_names, api_archive, client,
                                               credentials, url, dest, args.smoke, bench_runtime,
                                               sum(counts[task.name].values()), label, args.agent,
-                                              rest_cache=args.rest_cache,
+                                              agent_python=args.agent_python, rest_cache=args.rest_cache,
                                               binary_mongo=not args.mongo_json,
                                               mongo_cache=args.mongo_cache,
                                               bulk_postgres=not args.postgres_original,
@@ -506,4 +535,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if WORKER:
+        with WORKER.claim():
+            WORKER.verify()
+            main()
+    else:
+        main()

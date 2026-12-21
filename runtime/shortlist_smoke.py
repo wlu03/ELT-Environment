@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from aiohttp import web
 
-from elt_environment.agent_worker import SHORTLIST_AGENTS
+from elt_environment.agent_worker import SHORTLIST_AGENTS, UNIQUE_CHAT_TOOL_ID_AGENTS
 from elt_environment.elt_bench_grader import compare_marts
 from elt_environment.protocol import call, completion, text_content
 from elt_environment.runner import AgentConfig, AgentFault, AgentSession, PROJECT_ROOT
@@ -59,6 +59,12 @@ def action(request, command: str, call_id: str = "fixture-call"):
         if name != "shell":
             args.pop("timeout")
         return call(name, {key: value for key, value in args.items() if key in properties}, call_id)
+    if any(tool["name"] == "run_code" for tool in request.tools):
+        args = json.dumps({"command": command, "description": "Build the fixture dbt model"})
+        return call("run_code", {
+            "code": f"const result = await tools.bash({args}); return result.output;",
+            "description": "Build the fixture dbt model",
+        }, call_id)
     return None
 
 
@@ -78,7 +84,66 @@ VERBOSE_BUILD = BUILD + " && python -c " + shlex.quote(
 )
 
 
+async def minimax_model_reply(session: AgentSession):
+    wire_ids = []
+    for command in (BUILD, "printf 'elt-minimax-history-complete\\n'"):
+        pending = await session.next_request()
+        if pending is None or pending.request.protocol != "chat":
+            raise AssertionError("MiniMax Code did not make the expected Chat Completions request")
+        shell = action(pending.request, command, "functions.run_code:0")
+        if shell is None:
+            raise AssertionError("MiniMax Code did not expose programmatic tool calling")
+        reply = completion(
+            pending.request, {"role": "assistant", "content": "", "tool_calls": [shell]},
+            pending.observation.length, 20,
+            unique_chat_tool_ids="minimax-code" in UNIQUE_CHAT_TOOL_ID_AGENTS,
+        )
+        wire_ids.append(reply["choices"][0]["message"]["tool_calls"][0]["id"])
+        pending.reply.set_result(reply)
+
+    pending = await session.next_request()
+    if pending is None or len(set(wire_ids)) != 2:
+        raise AssertionError("MiniMax Code did not preserve two independent tool calls")
+    observed = {message.get("tool_call_id"): text_content(message.get("content"))
+                for message in pending.request.messages if message["role"] == "tool"}
+    for tool_id, marker in zip(wire_ids, ("elt-fixture-complete", "elt-minimax-history-complete"), strict=True):
+        if marker not in observed.get(tool_id, ""):
+            raise AssertionError(f"MiniMax Code lost the {marker} observation")
+    pending.reply.set_result(completion(
+        pending.request, {"role": "assistant", "content": "ELT fixture"},
+        pending.observation.length, 20,
+    ))
+    if await session.next_request() is not None:
+        raise AssertionError("MiniMax Code did not finish the scripted conversation")
+
+
 async def model_reply(session: AgentSession, agent: str):
+    if agent == "codex-cli":
+        # Exercise a text-only turn, exact thread resume and an explicit submission.
+        for step in range(4):
+            pending = await session.next_request()
+            if pending is None or pending.request.protocol != "responses":
+                raise AssertionError("Codex CLI stopped before submission")
+            request = pending.request
+            message = {"role": "assistant", "content": "Applying now."}
+            if step == 1:
+                if "Applying now." not in str(request.messages):
+                    raise AssertionError("Codex CLI lost the original thread")
+                message = {"role": "assistant", "content": "", "tool_calls": [action(request, BUILD)]}
+            elif step == 2:
+                if not any("elt-fixture-complete" in text_content(m["content"])
+                           for m in request.messages if m["role"] == "tool"):
+                    raise AssertionError("Codex CLI lost the fixture tool result")
+                message = {"role": "assistant", "content": "", "tool_calls": [action(request, "/tmp/elt-submit")]}
+            elif step == 3:
+                message = {"role": "assistant", "content": "Fixture verified."}
+            pending.reply.set_result(completion(request, message, pending.observation.length, 20))
+        if await session.next_request() is not None or worker_result(session)["continuations"] != 1:
+            raise AssertionError("Codex CLI did not finish after a single continuation")
+        return
+    if agent == "minimax-code":
+        await minimax_model_reply(session)
+        return
     tool_sent = False
     tool_returned = False
     offload_read = False
@@ -89,7 +154,7 @@ async def model_reply(session: AgentSession, agent: str):
                 raise AssertionError(f"{agent} exited before returning the fixture tool result")
             return
         request = pending.request
-        expected = "responses" if agent == "codex-cli" else "chat"
+        expected = "chat"
         if request.protocol != expected:
             raise AssertionError(f"{agent} used {request.protocol}, expected {expected}")
         if agent == "deep-agents" and any(tool["name"] == "task" for tool in request.tools):

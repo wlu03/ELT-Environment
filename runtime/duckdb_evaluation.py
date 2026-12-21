@@ -1,4 +1,4 @@
-"""Evaluate the frozen 50-task DuckDB suite using isolated agent sessions."""
+"""Evaluate the frozen DuckDB suite using the selected agent harness."""
 
 from __future__ import annotations
 
@@ -28,7 +28,10 @@ from uuid import uuid4
 import yaml
 
 ENVIRONMENT = Path(__file__).resolve().parents[1]
-TASKGEN = ENVIRONMENT.parent / "ELT-taskgen"
+TASKGEN = Path(os.getenv("ELT_PILOT_TASKGEN", ENVIRONMENT.parent / "ELT-taskgen"))
+if os.environ.get("ELT_PILOT_TASKGEN"):
+    # Match the worker tools to their own taskgen package, even in an editable install.
+    sys.path.insert(0, str(TASKGEN / "src"))
 sys.path.insert(0, str(TASKGEN / "tools/elt_bench"))
 sys.path.insert(0, str(ENVIRONMENT / "src"))
 
@@ -76,7 +79,7 @@ class DuckDBGateway(GatewayBridge):
     """Limit DuckDB destinations to the storage opened by the current runner."""
 
     def __init__(self, scoped, shared, workspace, definitions, hosts, schema, *,
-                 local_root=LOCAL_ROOT, airbyte_directory="/local"):
+                 local_root=LOCAL_ROOT, airbyte_directory="/local", development_receipt=None):
         super().__init__(scoped, shared, workspace, definitions, "", "", hosts)
         self.schema = schema
         self.local_root = local_root
@@ -86,6 +89,9 @@ class DuckDBGateway(GatewayBridge):
         self.transport_failed = Event()
         self.connection_errors = {}
         self.diagnostics = Counter()
+        self.development_receipt = development_receipt
+        if development_receipt is not None:
+            write(development_receipt, {})
 
     def _send(self, method, path, headers, body, token):
         try:
@@ -203,7 +209,17 @@ class DuckDBGateway(GatewayBridge):
                         "sync or opening DuckDB.",
                         status=409,
                     )
-        return super().forward(method, path, headers, body)
+        result = super().forward(method, path, headers, body)
+        if self.development_receipt is not None and allowed and result.status in {200, 201, 202}:
+            with self.lock:
+                if next(reversed(self.job_connections), None) == last:
+                    self.transport_failed.set()
+                try:
+                    write(self.development_receipt, self.job_connections)
+                except OSError:
+                    self.transport_failed.set()
+                    raise
+        return result
 
     def _in_destination_scope(self, payload):
         definition = payload.get("definitionId")
@@ -279,7 +295,7 @@ def register_duckdb(api, workspace, *, image_tag="0.6.0-state-alias"):
 def verify_airbyte_gateway(server, scoped, workspace):
     credentials = b64encode(f"{scoped.username}:{scoped.password}".encode()).decode()
     request = Request(
-        f"http://127.0.0.1:{server.server_port}{PREFIX}workspaces/{workspace}",
+        f"http://{server.server_address[0]}:{server.server_port}{PREFIX}workspaces/{workspace}",
         headers={"Authorization": f"Basic {credentials}"},
     )
     try:
@@ -292,10 +308,12 @@ def verify_airbyte_gateway(server, scoped, workspace):
 
 def run_probe(*, release, inputs, output, network, port, runtime, label="inkling",
               local_root=LOCAL_ROOT, grader="elt_environment.duckdb_grader", agent_feedback=False,
-              agent_timeout_s=None, grader_deadline_s=None, agent="swe"):
+              agent_timeout_s=None, grader_deadline_s=None, agent="swe", agent_python=None):
     model, renderer = MODELS[label]
     startup = startup_identity(agent, agent_feedback)
-    if agent in SHORTLIST_AGENTS:
+    if agent_python is not None:
+        worker = Path(agent_python).expanduser().absolute()
+    elif agent in SHORTLIST_AGENTS:
         worker = COORDINATOR
     else:
         worker = OPENHANDS_WORKER if agent == "openhands" else WORKER
@@ -562,7 +580,8 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, exec
             result = (execute or run_probe)(
                 release=release, inputs=inputs, output=output, network=solver_network, port=port,
                 runtime=runtime, label=label, local_root=local_root, agent_feedback=args.agent_feedback,
-                **({"agent": getattr(args, "agent", "swe")} if execute is None else {}),
+                **({"agent": getattr(args, "agent", "swe"),
+                    "agent_python": getattr(args, "agent_python", None)} if execute is None else {}),
             )
             result = discard_gateway_failure(output, task, result, gateway)
             if result["groups_discarded"]:
@@ -650,6 +669,7 @@ def main():
     parser.add_argument("--task-id", action="append")
     parser.add_argument("--model", choices=MODELS, help="Run only this model.")
     parser.add_argument("--agent", choices=DUCKDB_AGENTS, default="swe")
+    parser.add_argument("--agent-python", type=Path, help="Python interpreter for the selected agent worker.")
     parser.add_argument("--agent-feedback", action="store_true")
     parser.add_argument("--checkpoint-after", type=int, choices=range(1, 101), metavar="SCORES",
                         help="Pause after this many scored attempts in the selected models and tasks.")

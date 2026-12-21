@@ -1,0 +1,22 @@
+#!/bin/bash
+set -eu
+# A root process with all capabilities dropped must have explicit access.
+if [[ "$1" == run && ( " $* " == *" --network-alias elt-solver "* || " $* " == *" --name elt-duckdb-grade-"* ) ]]; then
+    for mount in "$@";do
+        case "$mount" in
+        /*:/workspace|/*:/results|/*:/submission:ro)
+            dir="${mount%%:*}"
+            [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || exit 15
+            acl="$(dirname "$0")/../../.state/acl/bin/setfacl"
+            "$acl" -R -P -m u:0:rwX "$dir"
+            find "$dir" -type d -exec "$acl" -m d:u:"$(id -u)":rwx {} +
+            ;;
+        esac
+    done
+fi
+# Linux bridge-only relays need the Docker Desktop host alias.
+if [[ "$1" == run && " $* " == *" --network bridge "* && ( " $* " == *" /relay.py "* || " $* " == *" /opt/elt/model_relay.py "* ) ]]; then
+    shift
+    exec /usr/bin/docker run --add-host=host.docker.internal:host-gateway "$@"
+fi
+exec /usr/bin/docker "$@"

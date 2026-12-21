@@ -133,13 +133,16 @@ CONTAINER_ENV_PASSTHROUGH = (
 CONTAINER_ENV_FIXED = {
     "BASH_DEFAULT_TIMEOUT_MS": "600000",
     "BASH_MAX_TIMEOUT_MS": "1800000",
+    "DBT_LOG_PATH": "/tmp/elt-dbt-logs",
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_TELEMETRY": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 }
 
 SYSTEM_PROMPT_TEMPLATE = """Your working directory is /workspace. Use Read, Write, Edit, Glob and Grep
-for files and Bash for commands. Wait for each tool result."""
+for files and Bash for commands. Wait for each tool result.
+Use bounded Read ranges for long files. Filter provider schemas to the relevant resource.
+Preserve command exit status when limiting output."""
 
 # Tools the agent may use, all executed inside the container. Listing Bash
 # here approves every shell command without a prompt.
@@ -502,9 +505,7 @@ async def _run_task_body(
 
     system_prompt = SYSTEM_PROMPT_TEMPLATE
 
-    # The CLI runs inside the container through the wrapper, so every tool is
-    # container-scoped. The remaining options remove web and sub-agent tools
-    # and the operator's own Claude Code settings, plugins, and MCP servers.
+    # `tools` narrows the model-visible inventory; `allowed_tools` only grants approval.
     guard = SandboxGuard()
     options = ClaudeAgentOptions(
         system_prompt=system_prompt,

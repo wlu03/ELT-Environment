@@ -1,5 +1,6 @@
 """Shared helpers for ELT-Bench agent runners."""
 
+from .submission import Submission
 from .warehouse import (
     CLOUD_TASK,
     DESTINATIONS,
@@ -20,6 +21,7 @@ __all__ = [
     "DESTINATIONS",
     "DestinationPreparationError",
     "DestinationSpec",
+    "Submission",
     "adapt_prompt",
     "destination_choices",
     "get_destination",

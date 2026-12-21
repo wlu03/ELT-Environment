@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from functools import lru_cache
 from pathlib import Path
 
 from elt_environment.agent_worker import DUCKDB_TOOLS, duckdb_task_prompt
@@ -21,17 +20,9 @@ MODELS = {
 }
 
 
-@lru_cache(maxsize=24)
-def _version_hash(path: Path, version: tuple[int, ...]) -> str:
-    """Reuse unchanged files only. Launchers can stay alive across many attempts."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def _file_hash(name: str) -> str:
-    path = Path(__file__).with_name(name)
-    stat = path.stat()
-    version = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-    return _version_hash(path, version)
+    # Same-size replacements can share inode and timestamps on fast local writes.
+    return hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
 
 
 def startup_identity(agent: str, feedback: bool = False) -> dict:

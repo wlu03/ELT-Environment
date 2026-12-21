@@ -2,6 +2,7 @@ agent:
   templates:
     system_template: |-
       Your shell starts in /workspace. Use one tool call per response and wait for its result.
+      Poll Airbyte jobs with short, bounded queries.
     instance_template: |-
       Build and run an Airbyte to Snowflake pipeline with Terraform and dbt.
       Work in /workspace/elt. Preserve the supplied files, including elt/main.tf.
@@ -56,6 +57,8 @@ agent:
       - path: tools/edit_replace
       - path: tools/submit
     enable_bash_tool: true
+    execution_timeout: 120
+    report_shell_failures: true
     parse_function:
       type: function_calling
   history_processors:

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from uuid import uuid4
+from tempfile import TemporaryDirectory, TemporaryFile
+from uuid import UUID, uuid4
 
 URL = "http://elt-model:7802/v1"
 MODEL = "elt-inkling"
@@ -57,6 +58,7 @@ def run_pi(config: dict) -> dict:
                         "contextWindow": config["context_length"], "maxTokens": config["max_tokens"]}],
         }}})
         write_json(root / "settings.json", {"compaction": {
+            "enabled": False,
             "reserveTokens": min(config["max_tokens"] + 6144, config["context_length"] // 2),
         }})
         status = pi_exit_status([
@@ -110,7 +112,7 @@ def run_opencode(config: dict) -> None:
                                          "output": config["max_tokens"]}}},
         }},
         "agents": {"build": {"steps": config["max_turns"] + 1}},
-        "compaction": {"background": False},
+        "compaction": {"background": False, "auto": False},
         "permissions": [{"action": "*", "resource": "*", "effect": "deny"}] + [
             {"action": name, "resource": "*", "effect": "allow"} for name in OPENCODE_TOOLS
         ],
@@ -119,14 +121,94 @@ def run_opencode(config: dict) -> None:
          "--title", "ELT benchmark task", config["prompt"]])
 
 
-def run_codex(config: dict) -> None:
+CODEX_SUBMIT = "/tmp/elt-submit"
+CODEX_INSTRUCTIONS = (
+    "Continue working with tools until both stages are verified or you cannot proceed. "
+    "To submit, run /tmp/elt-submit as the entire exec_command command, then give a brief "
+    "final report. A text reply alone does not submit the task."
+)
+
+
+def codex_submitted(item: dict) -> bool:
+    if item.get("status") != "completed" or item.get("exit_code") != 0:
+        return False
+    # Check the actual command, never a string in a model reply or a command's output.
+    try:
+        argv = shlex.split(item["command"])
+    except ValueError:
+        return False
+    return argv == [CODEX_SUBMIT] or (
+        len(argv) == 3 and Path(argv[0]).name in {"sh", "bash"}
+        and argv[1] in {"-c", "-lc"} and argv[2].strip() == CODEX_SUBMIT
+    )
+
+
+def codex_turn(prompt: str, thread: str | None) -> tuple[str, bool, bool]:
+    args = ["codex", "exec", "--skip-git-repo-check", "--json", "--sandbox", "danger-full-access"]
+    if thread:
+        args += ["resume", thread]
+    session = None
+    completed = failed = progressed = submitted = False
+    with TemporaryFile(mode="w+t", encoding="utf-8") as request:
+        request.write(prompt)
+        request.seek(0)
+        with subprocess.Popen([*args, "-"], cwd=WORKSPACE, stdin=request,
+                              stdout=subprocess.PIPE, text=True, errors="replace") as process:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                event = json.loads(line)
+                kind = event["type"]
+                if kind == "thread.started":
+                    session = str(UUID(event["thread_id"]))
+                elif kind == "turn.completed":
+                    completed = True
+                elif kind in {"turn.failed", "error"}:
+                    failed = True
+                elif kind == "item.completed":
+                    item = event["item"]
+                    if item["type"] == "command_execution" and codex_submitted(item):
+                        submitted = True
+                    elif item["type"] in {"command_execution", "file_change"}:
+                        submitted = False
+                        progressed |= item.get("status") == "completed" and item.get("exit_code", 0) == 0
+            if code := process.wait():
+                raise subprocess.CalledProcessError(code, args)
+    if failed or not completed or not session or (thread and session != thread):
+        raise RuntimeError("Codex CLI did not complete a turn in the expected session")
+    return session, progressed, submitted
+
+
+def codex_session(config: dict) -> dict:
+    thread = None
+    prompt = config["prompt"] + "\n" + CODEX_INSTRUCTIONS
+    consecutive = continuations = 0
+    # The bridge counts each model request, even within a single CLI turn.
+    for turn in range(config["max_turns"]):
+        thread, progressed, submitted = codex_turn(prompt, thread)
+        if submitted:
+            return {"finished": True, "exit_status": "submitted", "continuations": continuations}
+        if progressed:
+            consecutive = 0
+        if consecutive >= 3 or turn + 1 == config["max_turns"]:
+            break
+        consecutive += 1
+        continuations += 1
+        prompt = "Your last turn ended without submission. " + CODEX_INSTRUCTIONS
+    return {"finished": False, "exit_status": "incomplete", "continuations": continuations}
+
+
+def run_codex(config: dict) -> dict:
     cfg = Path("/root/.codex/config.toml")
     cfg.parent.mkdir(parents=True, exist_ok=True)
-    input_limit = config["context_length"] - config["max_tokens"]
+    # Codex 0.175.0 clamps a total-scope threshold to 90% of the window.
+    # Body scope honors the configured limit. The independent hard window can
+    # still trigger a summary request. The bridge rejects it before sampling.
     cfg.write_text(f"""model = {json.dumps(MODEL)}
 model_provider = "elt"
 model_context_window = {config['context_length']}
-model_auto_compact_token_limit = {max(1, int(input_limit * 0.85))}
+model_auto_compact_token_limit = 9223372036854775807
+model_auto_compact_token_limit_scope = "body_after_prefix"
+model_post_turn_compact_threshold_percent = 0
 approval_policy = "never"
 web_search = "disabled"
 
@@ -146,8 +228,11 @@ requires_openai_auth = false
 [model_providers.elt.capabilities]
 remote_compaction = "unsupported"
 """)
-    cli(["codex", "exec", "--skip-git-repo-check", "--json", "--ephemeral",
-         "--sandbox", "danger-full-access", "-"], prompt=config["prompt"])
+    # /tmp and /root (including the resumable thread) are private attempt tmpfs mounts.
+    submit = Path(CODEX_SUBMIT)
+    submit.write_text("#!/bin/sh\necho 'Submission recorded. Give your final report now.'\n")
+    submit.chmod(0o755)
+    return codex_session(config)
 
 
 def run_deep_agents(config: dict) -> None:
@@ -166,6 +251,7 @@ def run_deep_agents(config: dict) -> None:
     )
     register_harness_profile(f"openai:{MODEL}", HarnessProfile(
         general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+        excluded_middleware=frozenset({"SummarizationMiddleware"}),
     ))
     shell_env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "TF_CLI_CONFIG_FILE",
                                                  "CHECKPOINT_DISABLE") if key in os.environ}
@@ -204,12 +290,66 @@ def run_deep_agents(config: dict) -> None:
                              if hasattr(value, "model_dump") else str(value)), flush=True)
 
 
+def run_minimax_code(config: dict) -> dict:
+    import yaml
+
+    with TemporaryDirectory(prefix="elt-minimax-") as profile:
+        env = {**os.environ, "MINIMAX_DATA_DIR": profile, "MCODE_DISABLE_TELEMETRY": "1"}
+        cli([
+            "mcode", "provider", "add", "--name", "ELT bridge", "--base-url", URL,
+            "--api-format", "openai-completions", "--model", MODEL,
+            "--api-key-env", "ELT_BRIDGE_TOKEN",
+            "--context-limit", str(config["context_length"]),
+            "--output-limit", str(config["max_tokens"]),
+        ], env=env)
+        listed = subprocess.check_output(
+            ["mcode", "provider", "list", "--json"], cwd=WORKSPACE, env=env, text=True,
+            stdin=subprocess.DEVNULL,
+        )
+        provider = next(
+            item["providerId"] for item in json.loads(listed)["providers"]
+            if item["name"] == "ELT bridge" and item["baseUrl"] == URL
+        )
+        selected = f"{provider}/{MODEL}"
+        # MiniMax Code uses the profile default to choose BYOK at startup.
+        profile_config = Path(profile) / "config.yaml"
+        settings = yaml.safe_load(profile_config.read_text())
+        settings["defaultModel"] = selected
+        profile_config.write_text(yaml.safe_dump(settings))
+        command = [
+            "mcode", "exec", "--cwd", WORKSPACE, "--model", selected,
+            "--permission", "full", "--max-steps", str(config["max_turns"]),
+            "--output-format", "json", "--ptc", config["prompt"],
+        ]
+        result = subprocess.run(
+            command, cwd=WORKSPACE, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            text=True, check=False,
+        )
+        print(result.stdout, end="", flush=True)
+        if not result.stdout.strip():
+            result.check_returncode()
+            raise RuntimeError("MiniMax Code exited without an exec result")
+        outcome = json.loads(result.stdout)
+        if outcome.get("type") != "exec.result" or outcome.get("schemaVersion") != 1:
+            raise RuntimeError("MiniMax Code returned an invalid exec result")
+        status = outcome["status"]
+        if result.returncode and status != "limit_exceeded":
+            result.check_returncode()
+        model = outcome.get("model", {})
+        if model.get("providerId") != provider or model.get("modelId") != MODEL:
+            raise RuntimeError("MiniMax Code reported a different model route")
+        if status not in {"succeeded", "limit_exceeded"}:
+            raise RuntimeError(f"MiniMax Code ended with {status}")
+        return {"finished": status == "succeeded", "exit_status": status}
+
+
 def main() -> None:
     config = json.load(sys.stdin)
     os.environ.update(LANGSMITH_TRACING="false", LITELLM_LOCAL_MODEL_COST_MAP="True",
                       LITELLM_TELEMETRY="False", LANGCHAIN_TRACING_V2="false")
     runners = {"pi": run_pi, "mini-swe": run_mini_swe, "opencode": run_opencode,
-               "codex-cli": run_codex, "deep-agents": run_deep_agents}
+               "codex-cli": run_codex, "deep-agents": run_deep_agents,
+               "minimax-code": run_minimax_code}
     agent = config["agent"]
     status = runners[agent](config) or {"finished": True, "exit_status": "completed"}
     print(RESULT_PREFIX + json.dumps(status), flush=True)
