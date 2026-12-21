@@ -36,6 +36,7 @@ from elt_environment.admission import admit_tasks
 from elt_environment.grading import GraderConfig, grade_artifact
 from elt_environment.outcomes import DiscardGroupSignal, GraderOutcome, require_tinker_reward
 from elt_environment.protocol import completion
+from elt_environment.agent_worker import SHORTLIST_AGENTS
 from elt_environment.runner import AgentConfig, AgentFault, AgentSession, SubmissionViolation
 from elt_environment.tasks import TaskRef, discover_tasks, split_by_family
 
@@ -128,13 +129,13 @@ class EltEnv(Env):
         with logtree.scope_header("Policy Response"):
             logtree.log_formatter(ConversationFormatter(messages=[message]))
         if message.get("unparsed_tool_calls") or not termination.is_clean:
-
             if stop_reason is None and len(action) >= self.agent.max_tokens:
                 return await self._grade_workspace(budget=True, truncated=True)
             return await self._handle_format_error()
         try:
             reply = completion(
-                self.pending.request, message, self.pending.observation.length, len(action)
+                self.pending.request, message, self.pending.observation.length, len(action),
+                default_terminal_timeout_s=60 if self.agent.agent == "openhands" else None,
             )
         except (ValueError, TypeError):
             return await self._handle_format_error()
@@ -195,10 +196,10 @@ class EltEnv(Env):
         if self.format_retries:
             metrics["format_retries"] = float(self.format_retries)
         try:
-
-
             await self.session.stop_worker()
             if self.agent.agent == "swe" and (status := self.session.swe_exit_status()):
+                metrics[f"solver_exit_status/{status}"] = 1.0
+            elif self.agent.agent in SHORTLIST_AGENTS and (status := self.session.shortlist_exit_status()):
                 metrics[f"solver_exit_status/{status}"] = 1.0
             try:
                 files = self.session.artifact()
@@ -211,8 +212,6 @@ class EltEnv(Env):
             try:
                 outcome = await asyncio.shield(grading)
             except asyncio.CancelledError:
-
-
                 await grading
                 raise
             reward = require_tinker_reward(outcome)

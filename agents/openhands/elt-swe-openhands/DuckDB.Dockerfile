@@ -1,5 +1,5 @@
 FROM elt-swe-duckdb AS terraform_mirror
-FROM elt-swe-openhands
+FROM elt-swe-openhands:1.66.0
 
 RUN pip install --no-cache-dir dbt-duckdb==1.10.0 duckdb==1.4.2
 COPY --from=terraform_mirror /opt/elt-terraform /opt/elt-terraform

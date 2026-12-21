@@ -1,0 +1,28 @@
+{
+  "benchmark": "prompt_rendering",
+  "histories": 5,
+  "prompts": 297,
+  "tokens": 13528040,
+  "sha256": "07314448b29024b02a2e877ee5803f0246cb3c82860483554c8a7314cbbcab85",
+  "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "metrics": {
+    "retained_python_bytes": {
+      "before": 190127096,
+      "after": 56663481,
+      "factor": 3.355372678215798,
+      "reduction_pct": 70.19705123987168
+    }
+  },
+  "runs": {
+    "original": [
+      {
+        "retained_python_bytes": 190127096
+      }
+    ],
+    "cached": [
+      {
+        "retained_python_bytes": 56663481
+      }
+    ]
+  }
+}

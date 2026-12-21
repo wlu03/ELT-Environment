@@ -1,0 +1,36 @@
+{
+  "benchmark": "source_health",
+  "runs": 3,
+  "seconds": 65,
+  "services": 5,
+  "before": {
+    "ready_s": 6.069512916961685,
+    "idle_cpu_s": 13.342046999999999,
+    "anon_bytes": 270909440,
+    "elt-api_cpu_s": 1.5938839999999996,
+    "elt-files_cpu_s": 1.662655,
+    "elt-localstack_cpu_s": 0.636301,
+    "elt-mongodb_cpu_s": 8.300118999999999,
+    "elt-postgres_cpu_s": 1.149088
+  },
+  "after": {
+    "ready_s": 2.5410487920744345,
+    "idle_cpu_s": 3.88164,
+    "anon_bytes": 271187968,
+    "elt-api_cpu_s": 0.444604,
+    "elt-files_cpu_s": 0.671643,
+    "elt-localstack_cpu_s": 0.6456139999999999,
+    "elt-mongodb_cpu_s": 1.067468,
+    "elt-postgres_cpu_s": 1.057683
+  },
+  "outage": {
+    "failure_s": {
+      "after": 59.41016537498217,
+      "before": 60.45724412496202
+    },
+    "recovery_s": {
+      "after": 0.5484227500855923,
+      "before": 2.1236070829909295
+    }
+  }
+}

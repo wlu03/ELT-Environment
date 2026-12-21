@@ -1,0 +1,14 @@
+{
+  "benchmark": "generated_services",
+  "docker": false,
+  "sha256": "e5a64ca02221baaf755c04e1d6d4de7ad090c2aec6f25c0b5315585767806d15",
+  "tasks": 50,
+  "services_before": 250,
+  "services_after": 228,
+  "populations": 235,
+  "uploads": 1180,
+  "multipart": 20,
+  "compatibility_files": 565,
+  "before_commands": 1415,
+  "after_commands": 235
+}

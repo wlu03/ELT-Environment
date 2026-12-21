@@ -1,0 +1,17 @@
+{
+  "benchmark": "startup_roster",
+  "runs": 5,
+  "model": null,
+  "cases": 50,
+  "sha256": "8e7f1008753ad892de60f0fc6597e62bbf39d7c9f8d9ed1a61a8395cb554096f",
+  "after": {
+    "wall_s": 0.2326294999802485,
+    "cpu_s": 0.227757,
+    "peak_rss_bytes": 71172096
+  },
+  "before": {
+    "wall_s": 1.8807370000286028,
+    "cpu_s": 1.782497,
+    "peak_rss_bytes": 366067712
+  }
+}

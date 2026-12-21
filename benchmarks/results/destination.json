@@ -1,0 +1,37 @@
+{
+  "samples": [
+    [
+      "Method",
+      50000,
+      3,
+      "9420f35865c23212e062fce31787915517c7d6c85cdf9ee292b8184813516e99"
+    ],
+    [
+      "pages_words",
+      100000,
+      6,
+      "b60872615442c9cfc66b905513a461cc90bf1bae0297e59427bf5597e7570fe5"
+    ],
+    [
+      "status",
+      100000,
+      6,
+      "50fcb73342e931fc4d9fff1bcdc0d0666176a95ee5aa8488ea0aaa74a16eaaf7"
+    ]
+  ],
+  "runs": 5,
+  "median": {
+    "before": {
+      "wall_s": 4.273907169001177,
+      "cpu_s": 4.243598218,
+      "database_bytes": 25202688,
+      "peak_rss_bytes": 235536384
+    },
+    "after": {
+      "wall_s": 1.8005982099566609,
+      "cpu_s": 1.7906331910000004,
+      "database_bytes": 25202688,
+      "peak_rss_bytes": 236015616
+    }
+  }
+}

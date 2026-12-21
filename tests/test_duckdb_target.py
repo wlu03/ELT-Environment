@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
@@ -15,9 +16,10 @@ import yaml
 from task_fixtures import write_bundle
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
+from elt_environment.agent_worker import configure_claude_duckdb, configure_swe_duckdb
 from elt_environment.duckdb_grader import (
-    DbtReplayError, invalid_s3_stream, missing_required_streams, run_dbt, settle_jobs,
-    stage_submission,
+    DbtReplayError, fresh_storage, invalid_s3_stream, missing_required_streams,
+    offline_warehouse, run_dbt, sandbox, settle_jobs, stage_submission,
 )
 from elt_environment.duckdb_target import stage_duckdb_input
 from elt_environment.elt_bench_grader import (
@@ -26,7 +28,7 @@ from elt_environment.elt_bench_grader import (
 from elt_environment.grading import GraderConfig, grade_artifact
 from elt_environment.outcomes import DiscardGroup
 from elt_environment.runner import (
-    AgentConfig, AgentSession, SubmissionViolation, agent_image, public_snapshot,
+    PROJECT_ROOT, AgentConfig, AgentSession, SubmissionViolation, agent_image, public_snapshot,
     submission_artifact, validate_input,
 )
 from elt_environment.tasks import discover_tasks
@@ -97,6 +99,80 @@ class AirbyteRetryTests(unittest.TestCase):
 
 
 class DuckDBTargetTests(unittest.TestCase):
+    def test_new_docker_paths_preserve_loaded_files_and_restore_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "elt-duckdb-test"
+            store.mkdir()
+            (store / "development").write_text("old")
+            areas = set()
+            for value in ("one", "two", "three"):
+                with fresh_storage(store):
+                    self.assertEqual(list(store.iterdir()), [])
+                    db = store / "warehouse.duckdb"
+                    wal = store / "warehouse.duckdb.wal"
+                    db.write_text(value)
+                    wal.write_text("transactions")
+                    inode = db.stat().st_ino
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        with offline_warehouse(store) as mounted:
+                            self.assertFalse(store.exists())
+                            self.assertNotIn(mounted, areas)
+                            areas.add(mounted)
+                            self.assertEqual((mounted / db.name).stat().st_ino, inode)
+                            self.assertEqual((mounted / wal.name).read_text(), "transactions")
+                            raise RuntimeError("interrupted")
+                    self.assertEqual(db.read_text(), value)
+                    self.assertFalse(mounted.exists())
+            self.assertEqual(list(Path(tmp).iterdir()), [store])
+
+    def test_offline_replay_rejects_unexpected_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "warehouse"
+            store.mkdir()
+            with self.assertRaisesRegex(DbtReplayError, "Unexpected writer"):
+                with offline_warehouse(store):
+                    store.mkdir()
+                    (store / "external").write_text("do not replace")
+            self.assertEqual((store / "external").read_text(), "do not replace")
+
+    def test_successful_auto_remove_skips_redundant_docker_call(self):
+        success = subprocess.CompletedProcess([], 0, "", "")
+        with patch("elt_environment.duckdb_grader.subprocess.run", return_value=success) as run:
+            sandbox(Path("/example"), "python", "-V")
+            run.assert_called_once()
+            self.assertIn("--rm", run.call_args.args[0])
+            run.reset_mock()
+            run.side_effect = [subprocess.TimeoutExpired("docker", 1), success]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                sandbox(Path("/example"), "python", "-V")
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0][:3], ["docker", "rm", "-f"])
+            start = run.call_args_list[0].args[0]
+            self.assertEqual(run.call_args.args[0][-1], start[start.index("--name") + 1])
+
+    def test_openhands_duckdb_image_matches_the_versioned_worker(self):
+        self.assertEqual(agent_image(AgentConfig(agent="openhands"), "duckdb"), "elt-openhands-duckdb:1.66.0")
+        self.assertEqual(agent_image(AgentConfig(agent="openhands", image="custom"), "duckdb"), "custom")
+
+    def test_duckdb_replaces_the_swe_bulk_sync_steps(self):
+        path = PROJECT_ROOT / "agents/SWE-agent/config/elt_fc.yaml"
+        templates = yaml.safe_load(path.read_text())["agent"]["templates"]
+        original = templates["instance_template"]
+        configure_swe_duckdb(templates)
+        rewritten = templates["instance_template"]
+        self.assertIn("{{working_dir}}", rewritten)
+        self.assertIn("{{open_file}}", rewritten)
+        self.assertIn("submit tool", rewritten)
+        self.assertIn("trigger a sync for each applied connection_id", original)
+        self.assertIn("python check_job_status.py", original)
+        self.assertNotIn("check_job_status.py", rewritten)
+        self.assertNotIn("Snowflake", rewritten)
+        self.assertIn("/workspace/wait_for_job.py", rewritten)
+        self.assertNotIn("Trigger All Sync Jobs", rewritten)
+        self.assertNotIn("Airbyte API along with the retrieved connection IDs to trigger all jobs", rewritten)
+        self.assertIn("before triggering the next sync", rewritten)
+        self.assertIn("Start dbt only after all syncs succeed", rewritten)
+
     def test_benchmark_replay_waits_for_another_sync_between_retries(self):
         client = Mock()
         client.request.side_effect = [{"data": [{"jobId": 12}]}] + [{"data": []}] * 3
@@ -180,12 +256,15 @@ class DuckDBTargetTests(unittest.TestCase):
                 patch("elt_environment.elt_bench_grader.replay_connections",
                       side_effect=[[21], [22]]) as replay,
                 patch("elt_environment.elt_bench_grader.warehouse_rows",
-                      side_effect=[{"stream": 150}, {"stream": 100}]),
+                      side_effect=[{"stream": 150}, {"stream": 100}]) as reads,
                 patch("elt_environment.elt_bench_grader.sys.stderr"),
             ):
                 actual = replay_rows(client, ["connection"], ["connection"], store,
                                      "main", {"stream": 100})
         self.assertEqual(actual, {"stream": 100})
+        mounts = {call.args[0] for call in reads.call_args_list}
+        self.assertNotIn(store, mounts)
+        self.assertEqual(len(mounts), 2)
         self.assertEqual(replay.call_count, 2)
         client.request.assert_called_once_with("POST", "../../v1/jobs/get", {"id": 21})
 
@@ -258,6 +337,14 @@ class DuckDBTargetTests(unittest.TestCase):
             config = AgentConfig(agent="swe", inputs_root=str(root / "public"), duckdb_local_root=str(root))
             validate_input(config, task)
             self.assertEqual(agent_image(config, task.destination), "elt-swe-duckdb")
+            claude = AgentConfig(agent="claude", inputs_root=str(root / "public"),
+                                 duckdb_local_root=str(root), duckdb_control_port=12345)
+            claude.validate()
+            validate_input(claude, task)
+            self.assertEqual(agent_image(claude, task.destination), "elt-claude-duckdb")
+            with self.assertRaisesRegex(ValueError, "private control relay"):
+                validate_input(AgentConfig(agent="claude", inputs_root=str(root / "public"),
+                                           duckdb_local_root=str(root)), task)
             with self.assertRaisesRegex(ValueError, "duckdb_local_root"):
                 validate_input(AgentConfig(agent="swe", inputs_root=str(root / "public")), task)
             with self.assertRaisesRegex(ValueError, "agent=swe"):
@@ -266,6 +353,32 @@ class DuckDBTargetTests(unittest.TestCase):
             settings.write_text(settings.read_text().replace(WORKSPACE, "development-template"))
             with self.assertRaisesRegex(ValueError, "scoped Airbyte development workspace"):
                 validate_input(config, task)
+
+    def test_claude_duckdb_uses_the_scoped_relay_and_attempt_mounts(self):
+        upstream = SimpleNamespace(
+            TASK_INSTRUCTION=("7. Trigger Sync Jobs with a delay. Do NOT wait for a job.\n"
+                              "Set up dbt. When you need to connect to Databricks, use OAuth. "
+                              "See databricks_authentication.md for the required configuration details."),
+            CONTAINER_ENV_FIXED={"DISABLE_TELEMETRY": "1"},
+        )
+        spec = {"model_relay_name": "attempt-model", "model_bridge_port": 8800,
+                "image": "elt-claude-duckdb", "network": "private-solver", "duckdb_storage": "/test/duckdb"}
+        configure_claude_duckdb(upstream, spec)
+        self.assertNotIn("Do NOT wait", upstream.TASK_INSTRUCTION)
+        self.assertNotIn("databricks_authentication.md", upstream.TASK_INSTRUCTION)
+        self.assertIn("before triggering the next sync", upstream.TASK_INSTRUCTION)
+        self.assertEqual(upstream.get_destination("duckdb").display_name, "DuckDB")
+        with tempfile.TemporaryDirectory() as workspace, patch("elt_environment.agent_worker.subprocess.run") as run:
+            upstream.ensure_container("attempt-solver", Path(workspace))
+        relay, connect, solver = (call.args[0] for call in run.call_args_list)
+        self.assertIn("bridge", relay)
+        self.assertEqual(connect, ["docker", "network", "connect", "--alias", "elt-model",
+                                   "private-solver", "attempt-model"])
+        self.assertIn("--read-only", solver)
+        self.assertIn(f"{Path(workspace).resolve()}:/workspace", solver)
+        self.assertIn("/test/duckdb:/duckdb", solver)
+        self.assertNotIn("bridge", solver)
+        self.assertNotIn("--publish", solver)
 
     def test_snapshot_preparation_gives_each_attempt_a_distinct_airbyte_path(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -302,6 +415,34 @@ class DuckDBTargetTests(unittest.TestCase):
             staged = yaml.safe_load((root / "staged" / "config.yaml").read_text())
             self.assertEqual(staged["duckdb"]["config"]["destination_path"],
                              "/local/elt-bench-100/attempt/warehouse.duckdb")
+
+    def test_stage_supplies_postgres_connector_blocks_without_overriding_explicit_values(self):
+        defaults = {
+            "ssl_mode": {"disable": {}},
+            "tunnel_method": {"no_tunnel": {}},
+            "replication_method": {"detect_changes_with_xmin_system_column": {}},
+        }
+        explicit = {
+            "ssl_mode": {"require": {}},
+            "tunnel_method": {"password_authentication": {"tunnel_host": "fixture"}},
+            "replication_method": {"scan_changes_with_user_defined_cursor": {}},
+        }
+        for postgres in ({}, explicit):
+            with self.subTest(postgres=postgres), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                source = duckdb_task(root)
+                config_path = source / "config.yaml"
+                config = yaml.safe_load(config_path.read_text())
+                config["postgres"] = {"config": {"tables": ["customers"], **postgres}}
+                original = yaml.safe_dump(config)
+                config_path.write_text(original)
+                target = root / "staged"
+                stage_duckdb_input(source, target, root / "attempt")
+                staged = yaml.safe_load((target / "config.yaml").read_text())
+                self.assertEqual(staged["postgres"]["config"], {
+                    "tables": ["customers"], **defaults, **postgres,
+                })
+                self.assertEqual(config_path.read_text(), original)
 
     def test_feedback_checks_only_configured_and_applied_streams(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -456,13 +597,13 @@ class DuckDBTargetTests(unittest.TestCase):
             (root / "trigger_one.py").write_text("print('development scratch')\n")
             (root / ".terraform.lock.hcl").write_text("# Terraform provider lock\n")
 
-            self.assertEqual(submission_artifact(root, baseline, swe=False, duckdb=True, openhands=True), {
+            self.assertEqual(submission_artifact(root, baseline, swe=False, duckdb=True, sdk_agent=True), {
                 "elt/main.tf": "terraform {}\n",
             })
 
             (root / "check_job_status.py").write_text("print('changed helper')\n")
             with self.assertRaisesRegex(SubmissionViolation, "public input changed"):
-                submission_artifact(root, baseline, swe=False, duckdb=True, openhands=True)
+                submission_artifact(root, baseline, swe=False, duckdb=True, sdk_agent=True)
 
     def test_sibling_dbt_project_is_staged_under_elt(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -644,12 +785,17 @@ class DuckDBSessionTests(unittest.IsolatedAsyncioTestCase):
                     state.parent.mkdir(parents=True)
                     connection = "95977bc0-1d4d-4505-ad88-3ec3823c425d"
                     state.write_text(json.dumps({"resources": [{
-                        "type": "airbyte_connection", "instances": [{
-                            "attributes": {"connection_id": connection},
+                        "type": "airbyte_connection", "mode": "managed", "name": "pipeline",
+                        "instances": [{
+                            "attributes": {"connection_id": connection, "source_id": WORKSPACE,
+                                           "destination_id": CONNECTOR},
                         }],
                     }]}))
                     self.assertEqual(session.duckdb_replay_receipt(), {
                         "storage": str(shared), "connection_ids": [connection],
+                        "terraform_connections": {connection: {
+                            "name": "pipeline", "source_id": WORKSPACE, "destination_id": CONNECTOR,
+                        }},
                     })
                 finally:
                     await session.close()

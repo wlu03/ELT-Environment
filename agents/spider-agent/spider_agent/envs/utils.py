@@ -4,7 +4,6 @@ import hashlib
 import shutil
 from typing import Dict
 import os
-import pandas as pd
 import json
 import xml.etree.ElementTree as ET
 import yaml
@@ -16,6 +15,7 @@ def is_file_valid(file_path):
     ext = os.path.splitext(file_path)[1].lower()
     try:
         if ext == '.csv':
+            import pandas as pd
             pd.read_csv(file_path)
         elif ext == '.json':
             with open(file_path, 'r') as f:

@@ -1,0 +1,17 @@
+{
+  "benchmark": "startup_prompt",
+  "runs": 5,
+  "model": "Qwen/Qwen3.8-27B",
+  "cases": 16,
+  "sha256": "4abecaf54d980693d2aa79a4157bc128da3a27ce8b792d579fd9782a28e67dbf",
+  "after": {
+    "wall_s": 3.151387416990474,
+    "cpu_s": 3.0052060000000003,
+    "peak_rss_bytes": 645578752
+  },
+  "before": {
+    "wall_s": 4.461521958000958,
+    "cpu_s": 4.102933999999999,
+    "peak_rss_bytes": 727056384
+  }
+}

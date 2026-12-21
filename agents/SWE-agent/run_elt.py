@@ -18,9 +18,15 @@ AGENTS_DIR = SWE_ROOT.parent
 if str(AGENTS_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTS_DIR))
 
+from common.attempts import (  # noqa: E402
+    archive_attempt,
+    copy_solver_input as copy_task_input,
+    select_tasks,
+)
 from common import (  # noqa: E402
     adapt_prompt,
     destination_choices,
+    preflight_solver_roster,
     prepare_destination,
     resolve_benchmark_path,
     resolve_inputs_path,
@@ -45,14 +51,6 @@ def write_destination_config(destination: str, output_path: Path) -> None:
         yaml.safe_dump(config, handle, sort_keys=False)
 
 
-def copy_task_input(source: Path, destination: Path) -> None:
-    shutil.copytree(
-        source,
-        destination,
-        ignore=shutil.ignore_patterns("*_credential.json"),
-    )
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination", choices=destination_choices(), default="snowflake")
@@ -63,7 +61,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--elt_bench")
     parser.add_argument("--output_dir", default=str(AGENTS_DIR / "output"))
     parser.add_argument("--credential", help="Host-side credential JSON override.")
-    parser.add_argument("--only", default="", help="Comma-separated task names.")
+    parser.add_argument("--only", default=None, help="Comma-separated task names.")
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument(
@@ -88,13 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     if not benchmark_root.is_dir():
         raise SystemExit(f"elt-bench dir not found: {benchmark_root}")
 
-    tasks = sorted(path.name for path in benchmark_root.iterdir() if path.is_dir())
-    if args.only:
-        selected = {name.strip() for name in args.only.split(",") if name.strip()}
-        tasks = [name for name in tasks if name in selected]
-    if args.limit > 0:
-        tasks = tasks[: args.limit]
-
+    tasks = select_tasks(benchmark_root, args.only, args.limit)
+    preflight_solver_roster(args.destination, inputs_root, benchmark_root, tasks)
     experiment = f"swe-{args.model.split('/')[-1]}-{args.suffix}-{args.destination}"
     output_root = Path(args.output_dir).expanduser().resolve() / experiment
     failures = 0
@@ -145,8 +138,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
 
                 result = subprocess.run(command, cwd=SWE_ROOT, check=False)
-                if task_output.exists():
-                    shutil.rmtree(task_output)
+                archive_attempt(task_output)
                 task_output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(workspace, task_output)
                 if result.returncode:

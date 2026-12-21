@@ -1,0 +1,14 @@
+{
+  "benchmark": "generated_postgres",
+  "docker": true,
+  "input_sha256": "5a4da6abfe8326aa965a98efb670684f6ddc6ced3a6173355611e379550aebcf",
+  "output_sha256": "c181e7d4c2a28fd92d0c93d8ee6c7f5da16f1e0bc9fea4eebe3892ff2faba568",
+  "tasks": 49,
+  "populations": 245,
+  "bytes": 64149786,
+  "scripts": 710,
+  "before_commands": 1200,
+  "after_commands": 245,
+  "before_s": 81.39391794998664,
+  "after_s": 43.35060753754806
+}

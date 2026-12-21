@@ -32,7 +32,6 @@ import json
 import logging
 import os
 import secrets
-import shutil
 import subprocess
 import sys
 import time
@@ -74,11 +73,18 @@ AGENTS_DIR = Path(__file__).resolve().parents[1]
 if str(AGENTS_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTS_DIR))
 
+from common.attempts import (  # noqa: E402
+    archive_attempt,
+    copy_solver_input as copy_initial_files,
+    require_finished_session,
+    select_tasks,
+)
 from common import (  # noqa: E402
     DestinationPreparationError,
     adapt_prompt,
     destination_choices,
-    get_destination,
+    CLOUD_TASK as TASK_INSTRUCTION,
+    preflight_solver_roster,
     prepare_destination,
     resolve_benchmark_path,
     resolve_inputs_path,
@@ -97,7 +103,7 @@ _fmt = logging.Formatter(
     "[%(asctime)s %(levelname)s %(name)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-_file = logging.FileHandler(LOG_DIR / f"run-{_ts}.log", encoding="utf-8")
+_file = logging.FileHandler(LOG_DIR / f"run-{_ts}.log", encoding="utf-8", delay=True)
 _file.setFormatter(_fmt)
 _file.setLevel(logging.DEBUG)
 _std = logging.StreamHandler(sys.stdout)
@@ -109,60 +115,14 @@ logger.addHandler(_std)
 
 # ---------- constants ----------
 
-IMAGE_NAME = "elt-swe-openhands"
+IMAGE_NAME = "elt-swe-openhands:1.66.0"
 NETWORK_NAME = "elt-docker_elt_network"
 CONTAINER_WORKDIR = "/workspace"
 AGENT_SERVER_PORT = 18000  # host port; 8000 is taken by airbyte-abctl-control-plane
 AGENT_SERVER_READY_TIMEOUT_SEC = 120  # cold start ~10s; padded for slower hosts
 
-SYSTEM_PROMPT_TEMPLATE = """You are a data engineer skilled in databases, SQL, and building ELT pipelines.
-
-You are running inside Docker container `{container}` ({image} image on the
-{network} network). Your working directory is `{container_workdir}`. All your
-tools (file_editor / terminal / grep / glob) operate inside this container —
-paths are relative to {container_workdir}, and only files under
-{container_workdir} are visible. You may only modify files under
-{container_workdir}/elt.
-
-Your goal is to build an ELT pipeline by extracting data from multiple sources, such as custom APIs, PostgreSQL, MongoDB, flat files, and the cloud service S3.
-The extracted data will be loaded into a target system, Snowflake, followed by writing transformation queries to construct final tables for downstream use.
-This task is divided into two stages:
-1. Data Extraction and Loading – Using Airbyte's Terraform provider.
-2. Data Transformation – Using the DBT Project workflow for Snowflake.
-
-
-First, you should _always_ include a general thought about what you're going to do next.
-Then issue the corresponding tool call. Wait for the tool result before continuing with more discussion and commands.
-"""
-
-TASK_INSTRUCTION = """We're currently building the ELT pipeline using Airbyte Terraform and DBT. Here's the detailed instruction:
-
-INSTRUCTIONS:
- # Stage 1: Data Extraction and Loading Hints#
-1. Initialize the Airbyte Provider: Use /workspace/config.yaml to configure the username, password, and server URL in /workspace/elt/main.tf. You can refer to /workspace/documentation/airbyte_Provider.md, then run `terraform init`.
-• Important: You must not modify any provided code in /workspace/elt/main.tf.
-2. Configure Sources and Destinations: Use /workspace/config.yaml to set up the listed sources and destinations in in Terraform file located in /workspace/elt. The values in config.yaml represent the actual configurations required for the project.
-3. Refer to Documentation for Configuration Guidance: You must consult the Airbyte documentation located in /workspace/documentation to understand how to configure sources and destinations.
-• Important: The values in the documentation are for reference only. DO NOT use them directly. And you must not fill the fields with random values or placeholders. Instead, fill in the fields based on the field names in /workspace/documentation and the realistic values specified in /workspace/config.yaml. The field names in /workspace/documentation and /workspace/config.yaml may not match exactly. In such cases, you need to infer values for certain fields. If you forget the realistic values for configuring sources and destinations in Terraform file located in /workspace/elt, you must go back and read /workspace/config.yaml to retrieve them.
-4. Establish Connections: After creating sources and destinations, establish connections between them by following /workspace/documentation/connection.md. For each connection, include the name and sync_mode fields in configuration.streams to streamline only the tables defined in /workspace/config.yaml.
-5. Apply the Configuration: Once all necessary configurations are written, run `terraform apply` to create the resources.
-6. Retrieve Connection IDs: After successfully creating sources, destinations and connections, obtain the connection IDs for all newly created connections from the terraform.tfstate file, as these will be needed to trigger the jobs.
-7. Trigger Sync Jobs: For each connection ID, trigger the job using the Airbyte API (refer to /workspace/documentation/trigger_job.md and use /workspace/config.yaml to retrieve the required values).
-8. Monitor Job Status: After all jobs have been triggered, check the status of all jobs by running `python /workspace/check_job_status.py --server <server> --username <username> --password <password>` (replace <server>, <username>, and <password> with the actual values). Keep checking until all jobs have completed. Proceed to the next stage only if all data extraction and loading jobs are successful. If any job fails, fix it and retry before moving on.
-9. Error Handling: If an error occurs, DO NOT modify any provided files. Instead, verify the configuration against the provided documentation and review previous steps to identify and resolve the issue. If the issue persists after multiple retries, terminate the task.
-
-#  Stage 2: Data Transformation Hints#
-1. Initialize the DBT Project: Set up a new DBT project by configuring it with /workspace/config.yaml, and remove the example directory under the models directory.
-2. Understand the Data Model: Review data_model.yaml in /workspace to understand the required data models and their column descriptions. Then, write SQL queries to generate these defined data models, referring to the files in the /workspace/schemas directory to understand the schemas of source tables.
-• Important: Write a separate query for each data model, and if using any DBT project variables, ensure they have already been declared.
-3. Validate Table Locations: Ensure all SQL queries reference the correct database and schema names for source tables. If you encounter a "table not found" error, refer to /workspace/config.yaml to obtain the correct configuration. If the table does not exist, the issue is likely due to a failure in data extraction and loading in Stage 1, and you should return to Stage 1 to resolve it.
-4. Run the DBT Project: Execute `dbt run` to apply transformations and generate the final data models in Snowflake, fixing any errors reported by DBT.
-5. Terminate the Task: Terminate the task if all transformations align with data_model.yaml and the final tables in Snowflake are accurate and verified. Alternatively, terminate if you are unable to resolve the issues after multiple retries.
-
-When done (or giving up), print a single final line:
-    RESULT: SUCCESS   — pipeline built and final tables populated
-    RESULT: FAIL: <short reason>
-"""
+SYSTEM_PROMPT_TEMPLATE = """Your working directory is /workspace. Use file_editor, grep and glob for files
+and terminal for commands. Wait for each tool result."""
 
 # ---------- helpers ----------
 
@@ -238,21 +198,6 @@ def _wait_for_agent_server(url: str, timeout_sec: int) -> None:
 
 def stop_container(container_name: str) -> None:
     _run(["docker", "rm", "-f", container_name], check=False)
-
-
-def copy_initial_files(src: Path, dst: Path) -> None:
-    """Mirror `src` contents into `dst` (like `cp -r src/. dst/`)."""
-    dst.mkdir(parents=True, exist_ok=True)
-    for item in src.iterdir():
-        if item.name.endswith("_credential.json"):
-            continue
-        target = dst / item.name
-        if item.is_dir():
-            shutil.copytree(item, target, dirs_exist_ok=True)
-        else:
-            shutil.copy2(item, target)
-
-
 
 
 # ---------- trajectory capture ----------
@@ -338,6 +283,22 @@ class TrajectoryRecorder:
 
 # ---------- the main loop ----------
 
+def openhands_key(model: str) -> tuple[str, str]:
+    """Select only the requested provider's key or the explicit runner override."""
+    provider = model.split("/", 1)[0].lower() if "/" in model else ""
+    if not provider and model.lower().startswith("claude"):
+        provider = "anthropic"
+    elif not provider and model.lower().startswith(("gpt-", "o1", "o3", "o4")):
+        provider = "openai"
+    key_env = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}.get(
+        provider, "LLM_API_KEY"
+    )
+    value = os.environ.get("LLM_API_KEY") or os.environ.get(key_env)
+    if not value or not value.strip():
+        raise ValueError(f"Provide {key_env} or an explicit LLM_API_KEY before running OpenHands")
+    return key_env, value
+
+
 async def run_task(
     db: str,
     destination: str,
@@ -354,11 +315,12 @@ async def run_task(
     result_path = out_dir / "openhands" / "result.json"
 
     if result_path.exists() and not overwrite:
+        require_finished_session(result_path)
         logger.info("Skipping %s (result exists)", instance_id)
         return
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    openhands_key(model)
+    archive_attempt(out_dir)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
 
     db_ts = datetime.datetime.now().strftime("%Y%m%d@%H%M%S")
     db_log_path = LOG_DIR / f"{experiment_id}-{db}-{db_ts}.log"
@@ -382,6 +344,7 @@ async def run_task(
             model=model,
             max_turns=max_turns,
         )
+        require_finished_session(result_path)
     finally:
         logger.removeHandler(db_handler)
         db_handler.close()
@@ -409,22 +372,7 @@ async def _run_task_body(
     # Copy seed files into the mount dir.
     copy_initial_files(task_input_dir, out_dir)
 
-    api_key = (
-        os.environ.get("LLM_API_KEY")
-        or os.environ.get("ANTHROPIC_API_KEY")
-        or os.environ.get("OPENAI_API_KEY")
-    )
-    # litellm (running inside the container) reads the key from the provider's
-    # canonical env var, picked from the model's provider prefix.
-    provider = model.split("/", 1)[0].lower() if "/" in model else ""
-    key_env = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}.get(
-        provider, "ANTHROPIC_API_KEY"
-    )
-    if not api_key:
-        raise SystemExit(
-            "No LLM API key found in the environment. Export LLM_API_KEY or "
-            f"{key_env} (for {provider or 'the chosen'} models) before running."
-        )
+    key_env, api_key = openhands_key(model)
     container_env = {key_env: api_key}
 
     # Spin up the container running the openhands-agent-server.
@@ -434,13 +382,7 @@ async def _run_task_body(
         container_name, out_dir, AGENT_SERVER_PORT, session_key, env_extra=container_env
     )
 
-    system_prompt = adapt_prompt(SYSTEM_PROMPT_TEMPLATE, destination).format(
-        db=db,
-        container=container_name,
-        image=IMAGE_NAME,
-        network=NETWORK_NAME,
-        container_workdir=CONTAINER_WORKDIR,
-    )
+    system_prompt = SYSTEM_PROMPT_TEMPLATE
     # The agent and the condenser each register their LLM in the agent-server's
     # LLM registry. Distinct `usage_id`s are required — sharing the default
     # makes the second registration fail with "Usage ID 'default' already
@@ -482,13 +424,7 @@ async def _run_task_body(
         max_iteration_per_run=max_turns,
     )
 
-    destination_name = get_destination(destination).display_name
-    prompt = (
-        f"Build the ELT pipeline for the `{db}` now. "
-        f"All configuration values (including the {destination_name} namespace) "
-        "must come from /workspace/config.yaml.\n\n"
-        f"{adapt_prompt(TASK_INSTRUCTION, destination)}"
-    )
+    prompt = adapt_prompt(TASK_INSTRUCTION, destination)
 
     try:
         conversation.send_message(
@@ -563,13 +499,14 @@ async def main_async(args: argparse.Namespace) -> None:
     if not elt_bench_root.is_dir():
         raise SystemExit(f"elt-bench dir not found: {elt_bench_root}")
 
-    databases = sorted(p.name for p in elt_bench_root.iterdir() if p.is_dir())
-    if args.only:
-        wanted = set(args.only.split(","))
-        databases = [d for d in databases if d in wanted]
-    if args.limit and args.limit > 0:
-        databases = databases[: args.limit]
-
+    databases = select_tasks(elt_bench_root, args.only, args.limit)
+    if args.max_turns < 1:
+        raise ValueError("Use a positive --max_turns")
+    preflight_solver_roster(args.destination, inputs_root, elt_bench_root, databases)
+    if args.dry_run:
+        for database in databases:
+            print("Validated", args.destination, database)
+        return
     logger.info("Experiment %s — %d tasks", experiment_id, len(databases))
 
     failures = 0
@@ -590,9 +527,10 @@ async def main_async(args: argparse.Namespace) -> None:
             failures += 1
             logger.error("Task %s aborted before the agent session: %s", db, exc)
         except Exception:
+            failures += 1
             logger.exception("Task %s failed", db)
     if failures:
-        raise SystemExit(f"{failures} task(s) aborted: destination preparation failed")
+        raise SystemExit(f"{failures} of {len(databases)} selected task(s) failed or were incomplete")
 
 
 def parse_args() -> argparse.Namespace:
@@ -611,7 +549,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--elt_bench",
                    help="Task directory (default: elt-bench/<destination>).")
     p.add_argument("--output_dir", default=str(AGENTS_DIR / "output"))
-    p.add_argument("--only", default="", help="Comma-separated DBs to run (default: all).")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Validate selected inputs without a reset, container or model call.")
+    p.add_argument("--only", default=None, help="Comma-separated DBs to run (default: all).")
     p.add_argument("--limit", type=int, default=100,
                    help="Run only the first N DBs (after --only filter). "
                         "Default 100; pass 0 for no limit.")

@@ -1,0 +1,29 @@
+{
+  "runs": 3,
+  "oracle": false,
+  "benchmark": "mongodb_binary",
+  "docker": true,
+  "input_sha256": "f8e9a81a59f2e2476f8071dba7b7e15560d4f833612246e3b48eb78561f648cf",
+  "output_sha256": "fd2cd85c33ac9efa9f46fc062a0617312ef7a6a5b63fea3bb760cb0b569c9172",
+  "collections": 2,
+  "documents": 1464098,
+  "binary_collections": 2,
+  "jsonl": {
+    "peak_rss_bytes": 277708800,
+    "stage_s": 8.907477250089869,
+    "stage_cpu_s": 8.696809,
+    "staged_bytes": 908514384,
+    "wall_s": 52.86954999901354,
+    "docker_client_cpu_s": 0.060000000000001275,
+    "container_cpu_s": 105.23614
+  },
+  "bson": {
+    "peak_rss_bytes": 257884160,
+    "stage_s": 14.198723751003854,
+    "stage_cpu_s": 13.946966,
+    "staged_bytes": 180650874,
+    "wall_s": 10.247499375022016,
+    "docker_client_cpu_s": 0.040000000000007585,
+    "container_cpu_s": 20.324786000000017
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "benchmark": "rest_verification",
+  "cases": 193,
+  "runs": 3,
+  "verified_sha256": "df1431b0ab5bfb5ee0f59f0038b96c3a9d967a45574878f6a816f1f1849fdd31",
+  "scope": "Entire CLI including imports, worker startup and client verification. Both modes run the updated code.",
+  "cold": {
+    "isolated": {
+      "wall_s": 124.35,
+      "cpu_s": 119.53
+    },
+    "shared": {
+      "wall_s": 16.91,
+      "cpu_s": 16.3
+    }
+  },
+  "warm": {
+    "isolated": {
+      "wall_s": 104.82,
+      "cpu_s": 102.29
+    },
+    "shared": {
+      "wall_s": 3.19,
+      "cpu_s": 2.79
+    }
+  },
+  "nocache": {
+    "isolated": {
+      "wall_s": 115.03,
+      "cpu_s": 111.35
+    },
+    "shared": {
+      "wall_s": 17.19,
+      "cpu_s": 16.41
+    }
+  }
+}

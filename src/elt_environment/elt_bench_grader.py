@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 
-import pandas as pd
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from sqlglot import exp, parse_one
 import yaml
@@ -22,7 +21,8 @@ from elt_taskgen.runtime.airbyte import (
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import (
-    DbtReplayError, dbt_package_manifest, fresh_storage, local_dbt_package, registered_submission,
+    DbtReplayError, dbt_package_manifest, fresh_storage, local_dbt_package,
+    offline_warehouse, registered_submission,
     reward, run_dbt, sandbox, settle_jobs, stage_submission, warehouse_rows,
 )
 from elt_environment.duckdb_target import duckdb_config
@@ -35,17 +35,50 @@ from pathlib import Path
 import sys
 import duckdb
 
+CHUNK_TYPES = {
+    'VARCHAR', 'DOUBLE', 'BOOLEAN', 'TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT',
+    'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT',
+}
+
+
+def export(query, path):
+    # Pandas chooses some formats (especially timestamp precision) across a
+    # whole column. Keep that behavior, including duplicate label handling.
+    names = [column[0] for column in query.description]
+    if len(names) != len(set(names)) or any(
+        str(column[1]) not in CHUNK_TYPES for column in query.description
+    ):
+        query.fetchdf().to_csv(path, index=False)
+        return
+
+    with path.open('w', encoding='utf-8', newline='') as output:
+        first = True
+        while True:
+            frame = query.fetch_df_chunk(16)  # 16 DuckDB vectors, normally 32,768 rows.
+            if first or len(frame):
+                frame.to_csv(output, index=False, header=first)
+            if not len(frame):
+                return
+            first = False
+            del frame
+
+
 with duckdb.connect('/duckdb/warehouse.duckdb', read_only=True, config={
     'enable_external_access': 'false', 'threads': '1', 'memory_limit': '768MB',
     'temp_directory': '/results/.spill',
 }) as database:
     for index, sql in enumerate(json.loads(sys.argv[1])):
+        dest = Path('/results') / f'{index}.csv'
+        pending = dest.with_suffix('.pending')
         try:
-            results = database.execute(sql).fetchdf()
+            export(database.execute(sql), pending)
         except (duckdb.CatalogException, duckdb.BinderException, duckdb.ConversionException) as error:
+            # A conversion can fail after successful batches. A partial CSV
+            # would be graded as a submitted mart instead of unreadable.
+            pending.unlink(missing_ok=True)
             print(f'Mart {index} could not be read: {type(error).__name__}', file=sys.stderr)
             continue
-        results.to_csv(Path('/results') / f'{index}.csv', index=False)
+        pending.replace(dest)
 """
 
 
@@ -68,6 +101,8 @@ def mart_queries(evaluation: Path, task: str, marts: list[str]) -> list[str]:
 
 def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output: Path, *,
                   timeout: float = 240):
+    import pandas as pd
+
     outputs = sorted(gold.glob("*.csv"))
     if not outputs:
         raise ValueError(f"{task}: no benchmark reference outputs")
@@ -85,6 +120,8 @@ def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output
     evaluator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(evaluator)
     sort_keys = evaluator.load_sort_keys(str(evaluation / "sort_key.json")).get(task, {})
+    read_csv = (getattr(evaluator, "read_comparison_csv", None)
+                or getattr(evaluator, "read_table_csv", None))
     tables = {}
     for index, path in enumerate(outputs):
         observed = output / f"{index}.csv"
@@ -92,9 +129,17 @@ def compare_marts(storage: Path, evaluation: Path, gold: Path, task: str, output
             tables[path.stem] = {"match": False, "status": "unreadable"}
             continue
         keys = sort_keys.get(path.stem, [])
-        expected = evaluator.sort_by_keys(pd.read_csv(path, dtype=str), keys)
-        actual = evaluator.sort_by_keys(pd.read_csv(observed, dtype=str), keys)
-        tables[path.stem] = evaluator.check_corretness(expected, actual)
+        expected = read_csv(path) if read_csv else pd.read_csv(path, dtype=str)
+        actual = read_csv(observed) if read_csv else pd.read_csv(observed, dtype=str)
+        if hasattr(evaluator, "compare_frames"):
+            tables[path.stem] = evaluator.compare_frames(expected, actual, keys)
+        else:
+            # Older upstream checkouts expose only the individual steps.
+            tables[path.stem] = evaluator.check_corretness(
+                evaluator.sort_by_keys(expected, keys), evaluator.sort_by_keys(actual, keys)
+            )
+        # Release both sets of CSV buffers before reading the next mart.
+        del expected, actual
     return tables
 
 
@@ -155,8 +200,6 @@ def prepare_dbt_packages(root: Path, project: Path, dbt_utils: Path | None) -> b
 
 
 def wait_for_airbyte_slot(client: AirbyteClient) -> None:
-
-
     deadline = time.monotonic() + 120
     while any(
         client.request("GET", f"jobs?jobType=sync&status={status}&limit=1")["data"]
@@ -171,7 +214,6 @@ def wait_for_airbyte_slot(client: AirbyteClient) -> None:
 def replay_connections(client: AirbyteClient, registered: list[str], connections: list[str],
                        store: Path, *, sync_timeout: float = 1500) -> list[int]:
     for attempt in range(2):
-
         settle_jobs(client, registered, timeout=180, cancel=True)
         wait_for_airbyte_slot(client)
         jobs = []
@@ -190,7 +232,6 @@ def replay_connections(client: AirbyteClient, registered: list[str], connections
                     raise
             else:
                 return jobs
-
         print("Airbyte replay start conflicted, retrying from an empty DuckDB file", file=sys.stderr)
         time.sleep(5)
 
@@ -214,8 +255,9 @@ def replay_rows(client: AirbyteClient, registered: list[str], connections: list[
                 raise
             print(f"Airbyte replay job {error.job_id} hit a system error, retrying replay", file=sys.stderr)
             continue
-        actual = (warehouse_rows(store, schema, sorted(counts), [])
-                  if (store / "warehouse.duckdb").is_file() else {})
+        with offline_warehouse(store) as database:
+            actual = (warehouse_rows(database, schema, sorted(counts), [])
+                      if (database / "warehouse.duckdb").is_file() else {})
         print(json.dumps({"stage": "el", "expected": counts, "actual": actual}), file=sys.stderr)
         if actual == counts or not any(failed_attempts(client, job) for job in jobs):
             return actual
@@ -249,7 +291,6 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
 
     submission = temp / "submission"
     project = stage_submission(request["files"], submission)
-
     with airbyte_lease("elt-bench-grading.lock", store.parent):
         try:
             actual = replay_rows(client, sorted(registered), connections, store, config["schema"], counts,
@@ -263,11 +304,11 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
             dbt_utils = Path(runtime["dbt_utils"]) if runtime.get("dbt_utils") else None
             install_packages = prepare_dbt_packages(submission, project, dbt_utils)
             timeout = runtime.get("dbt_timeout_s", 240)
-
             memory_gb = 5 if sum(counts.values()) >= 50_000_000 else 2
-            run_dbt(store, submission, project, "elt_bench",
-                    install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
-            tables = compare_marts(store, evaluation, gold, task_id, temp / "marts", timeout=timeout)
+            with offline_warehouse(store) as database:
+                run_dbt(database, submission, project, "elt_bench",
+                        install_packages=install_packages, timeout=timeout, memory_gb=memory_gb)
+                tables = compare_marts(database, evaluation, gold, task_id, temp / "marts", timeout=timeout)
             print(json.dumps({"stage": "t", "marts": tables}), file=sys.stderr)
         elif el:
             print(json.dumps({"stage": "t", "status": "missing_unique_project"}), file=sys.stderr)

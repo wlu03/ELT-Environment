@@ -1,0 +1,28 @@
+{
+  "task": "amplitude",
+  "model_requests": 0,
+  "all_streams_match": true,
+  "streams": 2,
+  "rows": 16,
+  "terraform_apply_s": 12.28,
+  "sync_s": {
+    "postgres": 40.51,
+    "custom_api": 50.34
+  },
+  "gateway": {
+    "GET workspaces 200": 1,
+    "POST sources 200": 2,
+    "GET sources 200": 2,
+    "POST destinations 200": 1,
+    "GET destinations 200": 1,
+    "POST connections 200": 2,
+    "POST jobs 200": 2,
+    "GET jobs 200": 14
+  },
+  "wait_for_job": "pass",
+  "check_streams": "pass",
+  "check_job_status": "pass",
+  "dbt_source_totals": "pass",
+  "live_elapsed_s": 106.19,
+  "workspace_roster_unchanged": true
+}

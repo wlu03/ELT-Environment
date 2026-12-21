@@ -1,0 +1,12 @@
+{
+  "appended": 190,
+  "connection_ids": 2819,
+  "declaration_unchanged": 212,
+  "declared_all_labels": 582,
+  "declared_ids": 2813,
+  "multiple_tf_files": 297,
+  "other_states": 27,
+  "states": 583,
+  "through_utc": "2026-12-10T00:00:00+00:00",
+  "with_provider_copy": 402
+}

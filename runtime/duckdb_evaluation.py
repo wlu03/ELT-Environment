@@ -1,4 +1,4 @@
-"""Evaluate the frozen 50-task DuckDB suite using isolated SWE-agent sessions."""
+"""Evaluate the frozen 50-task DuckDB suite using isolated agent sessions."""
 
 from __future__ import annotations
 
@@ -43,24 +43,25 @@ from elt_taskgen.runtime.airbyte import (
     AIRBYTE_TERMINAL_JOB_STATUSES, AirbyteError, access_token_provider,
 )
 from elt_taskgen.runtime.airbyte_gateway import BasicCredential, ForwardResult, make_handler
-from elt_taskgen.runtime.source_environment import SourceEnvironment, _compose_document, _safe_project
-from elt_environment.agent_worker import SWE_STARTUP_FAILURES, start_private_swe
+from elt_taskgen.runtime.source_environment import _compose_document, _safe_project
+from elt_environment.agent_startup import MODELS, check_saved_score, check_saved_scores, startup_identity
+from elt_environment.agent_worker import (
+    DUCKDB_AGENTS, OPENHANDS_DUCKDB_IMAGE, OPENHANDS_RELEASE, PRIVATE_SDK_DOCKER_FLAGS, SHORTLIST_AGENTS,
+    SWE_STARTUP_FAILURES, start_private_swe,
+)
 from elt_environment.airbyte_runtime import (
     LOCAL_AIRBYTE_ROOT, ReplayAirbyteClient, airbyte_lease, is_transient_airbyte_error,
 )
 from elt_environment.duckdb_grader import settle_jobs
-from elt_environment.duckdb_target import duckdb_destination_path
+from elt_environment.duckdb_target import duckdb_destination_path, stage_duckdb_input, validate_duckdb_workspace
+from elt_environment.runner import AgentConfig, agent_image
+from elt_environment.source_services import GeneratedSources, configure_generated
 
-MODELS = {
-    "inkling": ("thinkingmachines/Inkling-2-Small", "tml_v0"),
-    "nemotron": ("nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
-                 "nemotron3_ultra_disable_thinking"),
-    "inkling-mini": ("thinkingmachines/Inkling-2-Mini:peft:65536:free", "tml_v0"),
-}
 DEFAULT_MODELS = ("inkling", "nemotron")
 IMAGE = "elt-swe-duckdb"
 LOCAL_ROOT = LOCAL_AIRBYTE_ROOT
 WORKER = ENVIRONMENT.parent / "elt_agent_eval_run/agentvenv/bin/python"
+OPENHANDS_WORKER = ENVIRONMENT / f".state/openhands-{OPENHANDS_RELEASE}/bin/python"
 COORDINATOR = ENVIRONMENT / ".venv/bin/python"
 CONNECTOR = "local/elt-destination-duckdb"
 
@@ -94,13 +95,21 @@ class DuckDBGateway(GatewayBridge):
             raise
         if result.status in {502, 503, 504}:
             self.transport_failed.set()
-        if method == "GET" and path == f"{PREFIX}workspaces/{self.workspace}" and result.status == 200:
+        if (method == "GET" and result.status == 200
+                and urlsplit(path).path == f"{PREFIX}workspaces/{self.workspace}"):
             try:
                 workspace = json.loads(result.body)
             except ValueError:
                 return result
-            if isinstance(workspace, dict) and workspace.get("dataResidency") == "":
-                workspace["dataResidency"] = "auto"
+            if isinstance(workspace, dict):
+                # The operator label includes the model and task. Neither is
+                # needed to configure a provider or identify this workspace.
+                if "name" in workspace:
+                    workspace["name"] = "ELT workspace"
+                if "slug" in workspace:
+                    workspace["slug"] = "elt-workspace"
+                if workspace.get("dataResidency") == "":
+                    workspace["dataResidency"] = "auto"
                 result = replace(result, body=json.dumps(workspace).encode())
         return result
 
@@ -285,16 +294,23 @@ def run_probe(*, release, inputs, output, network, port, runtime, label="inkling
               local_root=LOCAL_ROOT, grader="elt_environment.duckdb_grader", agent_feedback=False,
               agent_timeout_s=None, grader_deadline_s=None, agent="swe"):
     model, renderer = MODELS[label]
+    startup = startup_identity(agent, agent_feedback)
+    if agent in SHORTLIST_AGENTS:
+        worker = COORDINATOR
+    else:
+        worker = OPENHANDS_WORKER if agent == "openhands" else WORKER
     grader_command = shlex.join((str(COORDINATOR), "-m", grader, "--runtime", str(runtime)))
     command = [
         str(COORDINATOR), "-m", "elt_environment.probe",
         f"releases_root={release}", f"inputs_root={inputs}", f"agent={agent}",
-        f"agent_python={WORKER}", f"agent_network={network}",
+        f"agent_python={worker}", f"agent_network={network}",
         f"duckdb_local_root={local_root}", f"duckdb_control_port={port}",
         f"grader_command={grader_command}", f"model_name={model}", f"renderer_name={renderer}",
         "eval_families=0", "samples=1", "max_group_attempts=1", "context_length=65536",
         f"out_dir={output}",
     ]
+    if agent == "openhands":
+        command.append(f"agent_image={OPENHANDS_DUCKDB_IMAGE}")
     if agent_feedback:
         command.append("agent_feedback=True")
     if agent_timeout_s is not None:
@@ -304,7 +320,10 @@ def run_probe(*, release, inputs, output, network, port, runtime, label="inkling
     with (output / "probe.log").open("w") as log:
         Path(log.name).chmod(0o600)
         subprocess.run(command, cwd=ENVIRONMENT, stdout=log, stderr=subprocess.STDOUT, check=True)
-    return read(output / "summary.json")
+    path = output / "summary.json"
+    result = read(path)
+    check_saved_score(path, result, startup)
+    return result
 
 
 def discard_gateway_failure(output, task, result, gateway):
@@ -352,20 +371,56 @@ def save_gateway_requests(output, gateway, client=None):
         print("Could not retain the scoped Airbyte request counts", flush=True)
 
 
-def runtime_smoke(network, control_port, stage):
-    """Check the isolated solver, provider mirror, and scoped gateway without inference."""
+def runtime_smoke(network, control_port, stage, *, local_root=LOCAL_ROOT, agent="swe", agent_feedback=False):
+    """Exercise the final workspace and actual solver image without requesting inference."""
+    validate_duckdb_workspace(yaml.safe_load((stage / "config.yaml").read_text()), stage)
+    with (tempfile.TemporaryDirectory(prefix="elt-smoke-") as scratch,
+          tempfile.TemporaryDirectory(prefix="elt-duckdb-", dir=local_root) as directory):
+        workspace = Path(scratch) / "workspace"
+        storage = Path(directory)
+        storage.chmod(0o733)
+        stage_duckdb_input(stage, workspace, storage, agent_feedback=agent_feedback)
+        if (workspace / "check_streams.py").is_file() != agent_feedback:
+            raise ValueError("stream checker does not match the agent feedback setting")
+        smoke_solver(network, control_port, workspace, storage, agent)
+
+
+def smoke_solver(network, control_port, workspace, storage, agent):
     container = "elt-duckdb-smoke-" + uuid4().hex[:12]
+    mounts = ["--network", network, "-v", f"{workspace}:/workspace", "-v", f"{storage}:/duckdb"]
+    image = agent_image(AgentConfig(agent=agent), "duckdb")
     try:
-        start_private_swe(
-            {"container_name": container, "image": IMAGE, "duckdb_control_port": control_port},
-            ["--network", network, "-v", f"{stage}:/workspace"],
-        )
+        if agent == "swe":
+            start_private_swe(
+                {"container_name": container, "image": image, "duckdb_control_port": control_port},
+                mounts,
+            )
+        else:
+            subprocess.run([
+                "docker", "run", "--rm", "--detach", "--pull=never", "--name", container,
+                *PRIVATE_SDK_DOCKER_FLAGS, "--pids-limit=256", "--memory=4g", "--cpus=2",
+                "--tmpfs", "/tmp:rw,exec,nosuid,size=512m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
+                *mounts, "-w", "/workspace", "--entrypoint", "sleep", image, "infinity",
+            ], capture_output=True, check=True, timeout=45)
         script = """
-import base64, json, subprocess, urllib.request, yaml
+import base64, duckdb, json, subprocess, urllib.request, yaml
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 config = yaml.safe_load(open('/workspace/config.yaml'))
+workspace = Path('/workspace')
+for name in ('documentation/duckdb_start.md', 'documentation/README.md',
+             'documentation/destination_duckdb.md', 'wait_for_job.py', 'data_model.yaml', 'elt/main.tf'):
+    assert (workspace / name).stat().st_size, name
+assert any((workspace / 'schemas').iterdir())
+profile = yaml.safe_load((workspace / 'profiles.yml').read_text())['elt_environment']
+target = profile['outputs'][profile['target']]
+assert target['path'] == '/duckdb/warehouse.duckdb' and target['schema'] == 'elt_models'
+notes = (workspace / 'documentation/README.md').read_text()
+assert 'same database and schema the raw source' not in ' '.join(notes.lower().split())
+assert 'elt_models' in (workspace / 'documentation/duckdb_start.md').read_text()
+if '## Transformation specification' in notes:
+    assert 'elt_models' in notes and 'do not route marts' not in notes
+assert config['duckdb']['config']['destination_path'].startswith('/local/')
 c = config['Airbyte']['config']
 pair = base64.b64encode((c['username'] + ':' + c['password']).encode()).decode()
 def request(path, payload=None):
@@ -378,8 +433,10 @@ def request(path, payload=None):
             return reply.status, json.load(reply)
     except HTTPError as exc:
         return exc.code, json.load(exc)
-status, workspace = request('workspaces/' + c['workspace_id'])
-assert status == 200 and workspace.get('dataResidency') in {'auto', 'us', 'eu'}
+status, metadata = request('workspaces/' + c['workspace_id'])
+assert status == 200 and metadata.get('dataResidency') in {'auto', 'us', 'eu'}
+assert metadata['workspaceId'] == c['workspace_id'] and metadata['name'] == 'ELT workspace'
+assert metadata.get('slug', 'elt-workspace') == 'elt-workspace'
 assert request('/workspaces/' + c['workspace_id'])[0] == 200
 assert request('workspaces')[0] == 403
 assert request('/workspaces/outside-this-task')[0] == 403
@@ -394,20 +451,28 @@ status, error = request('destinations', body)
 assert status == 403 and 'duckdb.config.destination_path' in error['message'], (status, error)
 status, error = request('destinations', {**body, 'workspaceId': 'outside-this-task'})
 assert status == 403 and 'duckdb.config.destination_path' not in error['message'], (status, error)
-with TemporaryDirectory(prefix='elt-terraform-smoke-') as directory:
-    Path(directory, 'main.tf.json').write_text(json.dumps({
-        'terraform': {'required_providers': {
-            'airbyte': {'source': 'airbytehq/airbyte', 'version': '0.6.5'},
-        }},
-        'provider': {'airbyte': {key: c[key] for key in ('server_url', 'username', 'password')}},
-        'data': {'airbyte_workspace': {'scoped': {'workspace_id': c['workspace_id']}}},
-        'output': {'residency': {'value': '${data.airbyte_workspace.scoped.data_residency}'}},
-    }))
-    subprocess.run(['terraform', 'init', '-input=false'], cwd=directory, check=True, timeout=35)
-    subprocess.run(['terraform', 'plan', '-input=false'], cwd=directory, check=True, timeout=25)
+directory = workspace / 'elt'
+(directory / 'smoke.tf.json').write_text(json.dumps({
+    'locals': {'settings': '${yamldecode(file("../config.yaml")).Airbyte.config}'},
+    'provider': {'airbyte': {key: '${local.settings.' + key + '}' for key in ('server_url', 'username', 'password')}},
+    'data': {'airbyte_workspace': {'scoped': {'workspace_id': c['workspace_id']}}},
+    'output': {'residency': {'value': '${data.airbyte_workspace.scoped.data_residency}'}},
+}))
+subprocess.run(['terraform', 'init', '-input=false'], cwd=directory, check=True, timeout=35)
+subprocess.run(['terraform', 'plan', '-input=false'], cwd=directory, check=True, timeout=25)
+project = directory / 'smoke'
+(project / 'models').mkdir(parents=True)
+(project / 'dbt_project.yml').write_text(yaml.safe_dump({
+    'name': 'smoke', 'version': '1.0.0', 'profile': 'elt_environment', 'config-version': 2,
+    'models': {'smoke': {'+materialized': 'table'}},
+}))
+(project / 'models' / 'ready.sql').write_text('select 42 as answer')
+subprocess.run(['dbt', 'run', '--profiles-dir', str(workspace)], cwd=project, check=True, timeout=40)
+with duckdb.connect(target['path'], read_only=True) as db:
+    assert db.execute('select answer from elt_models.ready').fetchall() == [(42,)]
 """
-        subprocess.run(["docker", "exec", container, "python", "-c", script],
-                       check=True, timeout=70, stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "exec", "-i", container, "python", "-"],
+                       input=script, text=True, check=True, timeout=125, stdout=subprocess.DEVNULL)
     finally:
         subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=20)
 
@@ -429,7 +494,7 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, exec
         project = _safe_project(task, "development", directory)
         network, solver_network = project + "-source-network", project + "-solver"
         rendered = frozen / "populations" / "development" / "rendered"
-        source = SourceEnvironment(
+        source = GeneratedSources(
             release, task, "development", root, rendered, answer / "sources_serving.json",
             root / "compose.yaml", project, network,
         )
@@ -438,6 +503,8 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, exec
             server_script=Path(source_server.__file__).resolve(), network=network,
         )
         safe_agent_network(compose, solver_network)
+        manifest = read(source.manifest_path)
+        configure_generated(compose, manifest, rendered)
         source.compose_path.write_text(yaml.safe_dump(compose))
         shared = read(TASKGEN / "secrets/airbyte-gateway.json")
         scoped = BasicCredential("airbyte", secrets.token_urlsafe(32))
@@ -457,8 +524,8 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, exec
             airbyte.pop("snowflake_definition_id", None)
             airbyte.update(username=scoped.username, password=scoped.password, workspace_id=workspace,
                            server_url="http://elt-egress:7801/api/public/v1/")
-            hosts = {"elt-postgres", "elt-mongodb", "elt-localstack", "elt-api", "elt-files"}
-            hosts.update(item["bucket"] for item in read(source.manifest_path)["tables"].values()
+            hosts = set(compose["services"])
+            hosts.update(item["bucket"] for item in manifest["tables"].values()
                          if item.get("bucket"))
             gateway = DuckDBGateway(scoped, shared, workspace, definitions, hosts,
                                     config["duckdb"]["config"]["schema"],
@@ -488,7 +555,8 @@ def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, exec
                 "development": {key: str(value) for key, value in asdict(source).items()},
             })
             if args.smoke:
-                runtime_smoke(solver_network, port, stage)
+                runtime_smoke(solver_network, port, stage, local_root=local_root,
+                              agent=getattr(args, "agent", "swe"), agent_feedback=args.agent_feedback)
                 return AttemptResult.SCORED
             probe_started = True
             result = (execute or run_probe)(
@@ -581,14 +649,20 @@ def main():
     parser.add_argument("--limit", type=int, default=50)
     parser.add_argument("--task-id", action="append")
     parser.add_argument("--model", choices=MODELS, help="Run only this model.")
-    parser.add_argument("--agent", choices=("swe", "openhands"), default="swe")
+    parser.add_argument("--agent", choices=DUCKDB_AGENTS, default="swe")
     parser.add_argument("--agent-feedback", action="store_true")
-    parser.add_argument("--checkpoint-after", type=int, choices=range(1, 101), metavar="SCORES")
+    parser.add_argument("--checkpoint-after", type=int, choices=range(1, 101), metavar="SCORES",
+                        help="Pause after this many scored attempts in the selected models and tasks.")
     parser.add_argument("--retry-unscored", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.limit <= 50:
         parser.error("--limit must be between 1 and 50")
     labels = ("smoke",) if args.smoke else (args.model,) if args.model else DEFAULT_MODELS
+    if not args.smoke:
+        try:
+            check_saved_scores(args.output, labels, args.agent, args.agent_feedback)
+        except ValueError as exc:
+            parser.error(str(exc))
     for label in labels:
         if label == "smoke":
             continue
@@ -626,12 +700,13 @@ def main():
                 return run_with_startup_retry(args, record, label, api, credentials_file, url)
 
     def checkpoint_reached():
-        if args.checkpoint_after is None:
+        if args.checkpoint_after is None or args.smoke:
             return False
-        scores = sorted(
-            str(path.relative_to(args.output)) for path in args.output.glob("*/*/summary.json")
-            if not read(path)["groups_discarded"]
+        completed = check_saved_scores(
+            args.output, labels, args.agent, args.agent_feedback,
+            task_ids={record["task_id"] for record in records},
         )
+        scores = sorted(str(path.relative_to(args.output)) for path in completed)
         if len(scores) < args.checkpoint_after:
             return False
         write(args.output / f"checkpoint-{args.checkpoint_after:02d}.json", {
@@ -650,8 +725,7 @@ def main():
             if summary.is_file():
                 saved = read(summary)
                 if not saved["groups_discarded"]:
-                    if saved.get("agent") != args.agent:
-                        parser.error(f"{summary} was scored by another agent; use a separate --output")
+                    check_saved_score(summary, saved, startup_identity(args.agent, args.agent_feedback))
                     continue
                 if args.checkpoint_after is not None and not args.retry_unscored:
                     pending.append((record, label))
@@ -670,8 +744,11 @@ def main():
         unscored = startup_failures
         for record, label in pending:
             summary = args.output / label / record["task_id"] / "summary.json"
-            if summary.is_file() and not read(summary)["groups_discarded"]:
-                continue
+            if summary.is_file():
+                saved = read(summary)
+                if not saved["groups_discarded"]:
+                    check_saved_score(summary, saved, startup_identity(args.agent, args.agent_feedback))
+                    continue
             unscored += evaluate(record, label) is not AttemptResult.SCORED
             if checkpoint_reached():
                 return

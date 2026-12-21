@@ -13,15 +13,16 @@ import os
 import shlex
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import chz
 from tinker_cookbook import cli_utils, model_info
-from tinker_cookbook.rl.train import Config, main
 
-from elt_environment.env import EltDatasetBuilder, RetryWholeGroup
-from elt_environment.progress import training_progress
 from elt_environment.runner import AgentConfig, preflight
 from elt_environment.tasks import discover_tasks
+
+if TYPE_CHECKING:
+    from tinker_cookbook.rl.train import Config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RELEASES = PROJECT_ROOT / "training-data"
@@ -96,6 +97,12 @@ def default_renderer_name(model_name: str) -> str:
 def build_config(cli: CLIConfig) -> Config:
     """Translate the command-line settings into the Cookbook training config."""
 
+    # Probes share the CLI configuration helpers but never train. Importing
+    # the trainer also loads the supervised dataset and dataframe stack.
+    from tinker_cookbook.rl.train import Config
+
+    from elt_environment.env import EltDatasetBuilder, RetryWholeGroup
+
     renderer_name = cli.renderer_name or default_renderer_name(cli.model_name)
     run_name = (
         f"elt-{cli.model_name.replace('/', '-')}-g{cli.group_size}x{cli.groups_per_batch}"
@@ -143,6 +150,10 @@ async def cli_main(cli: CLIConfig) -> None:
     check_run(cli)
     if not os.environ.get("TINKER_API_KEY"):
         raise SystemExit("TINKER_API_KEY is not set; put it in .env or the environment")
+    from tinker_cookbook.rl.train import main
+
+    from elt_environment.progress import training_progress
+
     config = build_config(cli)
     cli_utils.check_log_dir(config.log_path, behavior_if_exists=cli.behavior_if_log_dir_exists)
     logger.info("log path: %s", config.log_path)
@@ -170,13 +181,14 @@ def agent_config(cli) -> AgentConfig:
 
 
 def check_run(cli):
-    """Reject unavailable runtimes and ambiguous grading before a paid API call."""
+    """Return the discovered roster after validating the runtime and grading setup."""
     if not shlex.split(cli.grader_command):
         raise ValueError("set grader_command to your trusted hidden-replay grader")
     tasks = discover_tasks(Path(cli.releases_root))
     if not tasks:
         raise ValueError("no task releases found")
     preflight(agent_config(cli), tasks)
+    return tasks
 
 
 if __name__ == "__main__":
