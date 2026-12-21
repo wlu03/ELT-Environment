@@ -5,7 +5,10 @@
 Keep `ELT-Bench/` and `ELT-taskgen/` beside `ELT-Environment/`. Install both
 Python environments and start the local Airbyte control plane. Build `elt-swe`
 using the [agent setup](../agents/README.md), then build the DuckDB solver
-image. On `main`, the evaluator accepts `swe` and `openhands`.
+image.
+
+For parallel pilot runs, [check the worker graders](worker-graders/README.md).
+Each worker can reuse a dedicated Airbyte instance between tasks.
 
 ```bash
 docker build -t elt-swe-duckdb \
@@ -22,9 +25,9 @@ docker save local/elt-source-postgres:3.8.5-bounded-fetch \
 ```
 
 Use the patched DuckDB destination with sources that emit global checkpoints,
-including MongoDB. For OpenHands, use matching `1.19.1` SDK, tools, and server
-versions. The [original control's setup](https://github.com/wlu03/ELT-Environment/blob/harness-tax/original-elt-bench/docs/harness-tax.md#setup-and-run)
-documents compatible pins. Use the `elt-openhands-duckdb` image tag on `main`.
+including MongoDB. For OpenHands, follow the
+[1.66.0 worker setup](../agents/openhands/README.md#setup) and use
+`elt-openhands-duckdb:1.66.0` so the SDK and server versions match.
 
 ## Run the 100-task benchmark
 
@@ -43,7 +46,7 @@ your coordinator does not already support the H200k tokenizer.
 
 ```bash
 uv pip install --python .venv/bin/python --target .state/elt-bench-100/tinker --no-deps \
-  tinker==0.38.0 tinker-cookbook==0.6.0 tml-renderers==0.4.2
+  tinker==0.38.0 tinker-cookbook==0.7.1 tml-renderers==0.4.2
 
 PYTHONPATH="$PWD/.state/elt-bench-100/tinker" ../ELT-taskgen/.venv/bin/python \
   runtime/elt_bench_evaluation.py --agent swe --task-id trains --output .state/trains

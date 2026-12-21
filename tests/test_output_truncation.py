@@ -1,6 +1,7 @@
 """A capped response preserves the score for work completed in earlier turns."""
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,14 +14,27 @@ from elt_environment.agent_worker import (
 )
 from elt_environment.env import EltEnv
 from elt_environment.outcomes import ValidReward
-from elt_environment.protocol import Request
+from elt_environment.protocol import Request, call, completion
 from elt_environment.runner import AgentConfig, AgentFault, AgentSession
 
 
 class OutputTruncationTests(unittest.IsolatedAsyncioTestCase):
+    def test_openhands_terminal_default_returns_control_without_replacing_explicit_timeouts(self):
+        request = Request("chat", {}, [], [], set())
+        calls = [call("terminal", {"command": "poll"}),
+                 call("terminal", {"command": "wait", "timeout": 600}),
+                 call("grep", {"pattern": "status"})]
+        message = {"role": "assistant", "content": "", "tool_calls": calls}
+        for default, expected in ((60, [60, 600, None]), (None, [None, 600, None])):
+            with self.subTest(default=default):
+                response = completion(request, message, 10, 20, default_terminal_timeout_s=default)
+                tools = response["choices"][0]["message"]["tool_calls"]
+                self.assertEqual([json.loads(t["function"]["arguments"]).get("timeout") for t in tools], expected)
+
     def setUp(self):
         self.session = Mock()
         self.session.stop_worker = AsyncMock()
+        self.session.solver_metrics.return_value = {}
         self.session.artifact.return_value = {"elt/main.tf": "terraform {}"}
         self.session.duckdb_replay_receipt.return_value = {"connection_ids": ["test-id"]}
         self.renderer = Mock()
@@ -36,6 +50,7 @@ class OutputTruncationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def assert_replayed(self, action, extra):
+        self.env.agent = AgentConfig(max_turns=1, max_tokens=4)
         self.env.pending = SimpleNamespace(reply=asyncio.get_running_loop().create_future())
         with patch("elt_environment.env.run_grader", new_callable=AsyncMock) as grader:
             grader.return_value = ValidReward(0.75, {"el_pass": 1.0})
@@ -56,16 +71,57 @@ class OutputTruncationTests(unittest.IsolatedAsyncioTestCase):
     async def test_full_length_missing_stop_reason_replays_legacy_truncation(self):
         await self.assert_replayed([5, 6, 7, 8], None)
 
+    async def test_truncated_command_is_never_executed_and_retry_preserves_budget(self):
+        pending = self.env.pending = SimpleNamespace(
+            request=Request("chat", {}, [{"role": "user", "content": "Build"}], [], set()),
+            reply=asyncio.get_running_loop().create_future(),
+        )
+        self.renderer.build_generation_prompt.return_value = SimpleNamespace(length=10)
+        retry = await self.env.step([1, 2], extra={"stop_reason": "length"})
+        self.assertEqual(retry.metrics["truncation_retry"], 1.0)
+        self.assertFalse(retry.episode_done)
+        self.assertFalse(pending.reply.done())
+        self.renderer.parse_response.assert_not_called()
+        self.assertIn("Split long edits", self.renderer.build_generation_prompt.call_args.args[0][-1]["content"])
+        self.renderer.parse_response.return_value = (
+            {"role": "assistant", "content": "Complete action"}, SimpleNamespace(is_clean=True),
+        )
+        self.session.next_request = AsyncMock(return_value=None)
+        with patch("elt_environment.env.run_grader", new_callable=AsyncMock, return_value=ValidReward(0.5)):
+            result = await self.env.step([3], extra={"stop_reason": "stop"})
+        self.assertEqual(result.metrics["model_calls"], 2.0)
+        self.assertEqual(result.metrics["truncation_retries"], 1.0)
+        self.assertEqual(result.metrics["output_truncated"], 0.0)
+        self.assertEqual(pending.reply.result()["choices"][0]["message"]["content"], "Complete action")
+
+    async def test_two_truncated_outputs_stop_without_executing_either(self):
+        self.env.pending = SimpleNamespace(
+            request=Request("chat", {}, [], [], set()),
+            reply=asyncio.get_running_loop().create_future(),
+        )
+        self.renderer.build_generation_prompt.return_value = SimpleNamespace(length=10)
+        await self.env.step([1], extra={"stop_reason": "length"})
+        with patch("elt_environment.env.run_grader", new_callable=AsyncMock, return_value=ValidReward(0.5)):
+            result = await self.env.step([2], extra={"stop_reason": "length"})
+        self.assertTrue(result.episode_done)
+        self.assertEqual(result.metrics["output_truncated"], 1.0)
+        self.assertEqual(result.metrics["truncation_retries"], 1.0)
+        self.assertEqual(result.reward, 0.5)
+        self.assertFalse(self.env.pending.reply.done())
+
     async def test_genuine_format_failure_keeps_its_own_metric(self):
+        self.env.agent = AgentConfig(max_turns=1, max_tokens=4)
+        self.env.pending = SimpleNamespace(reply=asyncio.get_running_loop().create_future())
         with patch("elt_environment.env.run_grader", new_callable=AsyncMock) as grader:
+            grader.return_value = ValidReward(0.5)
             result = await self.env.step([5, 6, 7, 8], extra={"stop_reason": "stop"})
-        self.assertEqual(result.reward, 0.0)
+        self.assertEqual(result.reward, 0.5)
         self.assertEqual(result.metrics["format_error"], 1.0)
         self.assertFalse(result.metrics.get("output_truncated"))
-        grader.assert_not_awaited()
+        grader.assert_awaited_once()
 
-    async def test_openhands_reprompts_once_and_grades_saved_work_if_retry_is_malformed(self):
-        self.env.agent = AgentConfig(agent="openhands", max_turns=3, max_tokens=4, context_length=20)
+    async def test_spider_reprompts_once_and_grades_saved_work_if_retry_is_malformed(self):
+        self.env.agent = AgentConfig(agent="spider", max_turns=3, max_tokens=4, context_length=20)
         messages = [{"role": "user", "content": "Write a dbt model."}]
         self.env.pending = SimpleNamespace(
             request=Request("chat", {}, messages, [], set()),
@@ -108,9 +164,22 @@ class OutputTruncationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.metrics["format_error"], 1.0)
         self.renderer.build_generation_prompt.assert_not_called()
 
+    async def test_pilot_submission_saved_and_graded_unchanged(self):
+        import os
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as d, patch.dict(os.environ, {"ELT_PILOT_TRACE":d}):
+            with patch("elt_environment.env.run_grader", new_callable=AsyncMock) as grader:
+                grader.return_value = ValidReward(0.5)
+                result = await self.env._grade_workspace(budget=False)
+            self.assertEqual(result.reward, 0.5)
+            grader.assert_awaited_once()
+            self.assertEqual(json.loads((Path(d)/"submission/files.json").read_text()),
+                             self.session.artifact.return_value)
+
     async def test_reported_swe_exit_preserves_replay_score(self):
         self.env.agent = AgentConfig(agent="swe")
-        self.session.swe_exit_status.return_value = "submitted (exit_format)"
+        self.session.solver_metrics.return_value = {"solver_exit_status/submitted (exit_format)": 1.0}
         with patch("elt_environment.env.run_grader", new_callable=AsyncMock) as grader:
             grader.return_value = ValidReward(0.75)
             result = await self.env._grade_workspace(budget=False)

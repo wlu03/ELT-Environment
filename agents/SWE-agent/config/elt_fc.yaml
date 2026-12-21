@@ -19,6 +19,7 @@ agent:
       Then, for every response, you must include exactly _ONE_ tool call/function call.
 
       Remember, you should always include a _SINGLE_ tool call/function call and then wait for a response from the shell before continuing with more discussion and commands. Everything you include in the DISCUSSION section will be saved for future reference.
+      Poll Airbyte jobs with short, bounded queries rather than one long shell loop.
 
     instance_template: |-
       We're currently building the ELT pipeline using Airbyte Terraform and DBT. Here's the detailed instruction:
@@ -71,6 +72,8 @@ agent:
       - path: tools/edit_replace
       - path: tools/submit
     enable_bash_tool: true
+    execution_timeout: 120
+    report_shell_failures: true
     parse_function:
       type: function_calling
   history_processors:

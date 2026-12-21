@@ -12,6 +12,7 @@ import json
 import secrets
 from dataclasses import dataclass
 
+from elt_environment import explicit_finish, pilot_trace as trace
 from aiohttp import web
 
 from elt_environment.protocol import Request, parse_request, stream_events
@@ -25,9 +26,12 @@ class Pending:
 
 
 class Bridge:
-    def __init__(self, renderer, *, bind_host: str = "127.0.0.1"):
+    def __init__(self, renderer, *, bind_host: str = "127.0.0.1",
+                 max_input_tokens: int | None = None, explicit_agent: str | None = None):
+        self.explicit_agent = explicit_agent
         self.renderer = renderer
         self.bind_host = bind_host
+        self.max_input_tokens = max_input_tokens
         self.token = secrets.token_urlsafe(32)
         self.pending: asyncio.Queue[Pending] = asyncio.Queue()
         self.requests: set[asyncio.Future] = set()
@@ -66,20 +70,36 @@ class Bridge:
         )
         try:
             body = await http.json()
+            count_only = http.path.endswith("count_tokens")
+            trace.begin(body,protocol,count_only,self.token)
             request = parse_request(protocol, body)
-            observation = request.render(self.renderer)
+            if self.explicit_agent:
+                request = explicit_finish.prepare(self.explicit_agent, request)
+                if not count_only:
+                    trace.emit("trajectory", stage="finish_policy", agent=self.explicit_agent,
+                               added_tool=self.explicit_agent in explicit_finish.ADDED,
+                               tools=[t["name"] for t in request.tools])
+            observation = request.render(
+                self.renderer, max_input_tokens=None if count_only else self.max_input_tokens
+            )
         except (ValueError, KeyError, TypeError, NotImplementedError):
             self.fail("provider_request_unsupported")
             return web.json_response(
                 {"error": {"message": "unsupported provider request"}}, status=400
             )
-        if http.path.endswith("count_tokens"):
+        if count_only:
             return web.json_response({"input_tokens": observation.length})
+        if trace.enabled() and trace.summary_marker(request.messages):
+            # No model policy call, compacted history or second chance with fewer messages.
+            trace.emit("trajectory", stage="blocked_compaction", status="unexpected_summarization")
+            self.fail("unexpected_summarization")
+            return web.json_response({"error": {"message": "Automatic summarization disabled"}}, status=400)
         future = asyncio.get_running_loop().create_future()
         self.requests.add(future)
         await self.pending.put(Pending(request, observation, future))
         try:
             reply = await future
+            trace.emit("model_responses",stage="bridge",body=reply)
             if not body.get("stream"):
                 return web.json_response(reply)
             response = web.StreamResponse(

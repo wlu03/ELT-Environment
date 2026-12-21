@@ -14,8 +14,6 @@ source = source.replace(connect, '''        job_id = os.getenv("WORKER_JOB_ID")
         local_job = bool(job_id) and path.startswith("/local/")
         if path.startswith("/local/"):
             duckdb_config.update(memory_limit="768MB" if local_job else "1024MB", threads=1)
-        # The connector generates unique IDs. An ART index on those IDs grows
-        # with every batch and cannot be evicted by the DuckDB buffer manager.
         identifier_constraint = "NOT NULL" if local_job else "PRIMARY KEY"
 ''' + connect, 1)
 identifier = "_airbyte_ab_id TEXT PRIMARY KEY"
@@ -28,8 +26,6 @@ source = source[:start] + '''        pending = Path(f"{path}.airbyte-pending.jso
         if pending is not None and pending.is_file():
             previous = json.loads(pending.read_text())
             if previous["job_id"] == job_id:
-                # The retry can replay rows written after the last checkpoint,
-                # including rows flushed when a failed source closed its pipe.
                 old_prefix = str(uuid.UUID(previous["prefix"] + "000000000000"))[:24]
                 end = previous.get("end", 0xffffffffffff)
                 batch_size = 500_000 if "end" in previous else end
@@ -61,7 +57,6 @@ source = source[:start] + '''        pending = Path(f"{path}.airbyte-pending.jso
             rows = size = 0
 
         try:
-            # Outside an Airbyte job, preserve the checkpoint transaction.
             if pending is None:
                 con.begin()
             for message in input_messages:

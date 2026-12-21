@@ -14,10 +14,11 @@ hidden replay, and train on multi-turn trajectories.
    task needs `public/<task_id>/` and `private/<task_id>/`. Provision Airbyte
    and the source services, then install the matching development inputs.
 
-Use `agent=swe`, `openhands`, `codex` (OpenAI Agents SDK), `claude`, or
-`spider`. Spider is Snowflake-only. The other runners support the original
-Snowflake, Databricks, and Redshift targets. The built-in DuckDB evaluator on
-`main` supports SWE-agent and OpenHands. Cloud runs need an external grader.
+The DuckDB evaluator accepts all 11 harnesses. The five original runners
+are `swe`, `openhands`, `codex`, `claude` and `spider`. See the
+[additional DuckDB runners](agents/harnesses/README.md) for the other six.
+Cloud runs need an external grader. Spider supports Snowflake. The other
+four original runners also support Databricks and Redshift.
 
 ## Run one task
 
@@ -33,7 +34,13 @@ checkout, validate the inputs before starting a run.
 
 Each attempt gets a fresh development workspace. The grader replays the
 submitted pipeline against hidden data and scores extraction/load and dbt
-marts separately. Infrastructure failures are unscored, not zero rewards.
+marts separately. Infrastructure failures leave the attempt unscored.
+
+## Parallel pilot grading
+
+[Check the worker graders](docs/worker-graders/README.md) to use one Airbyte
+instance per worker. The shared grader remains the default. Start a fresh
+pilot directory when changing grading modes.
 
 ## Probe and train
 
@@ -57,7 +64,7 @@ log probabilities, and rewards.
 
 Use the [original ELT-Bench control](https://github.com/wlu03/ELT-Environment/tree/harness-tax/original-elt-bench)
 and [fixed-and-new branch](https://github.com/wlu03/ELT-Environment/tree/harness-tax/fixed-and-new)
-for the harness-tax study. The [paired evaluation protocol](https://github.com/wlu03/ELT-Environment/blob/harness-tax/fixed-and-new/docs/harness-tax.md)
+for the harness-tax study. The [paired evaluation protocol](docs/harness-tax.md)
 holds the tasks, model, and grader constant across arms.
 
 ## Verification

@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Only on kind's PATH. Back its /var volume with a worker-owned directory on the data disk."""
+import os
+import re
+import sys
+
+args = sys.argv[1:]
+if args and args[0] == "run":
+    name = os.environ["ELT_KIND_NAME"]
+    if not re.fullmatch(r"elt-grader-0[1-6]", name):
+        raise SystemExit("Invalid grader cluster name")
+    if name + "-control-plane" not in args and "--name=" + name + "-control-plane" not in args:
+        raise SystemExit("Unexpected kind container name")
+    if args.count("/var") != 1 or args[args.index("/var") - 1] != "--volume":
+        raise SystemExit("Unknown kind volume arguments")
+    args[args.index("/var")] = name + "-var:/var"
+    args[1:1] = ["--cpus=4", "--memory=16g", "--memory-swap=16g"]
+os.execv("/usr/bin/docker", ["docker", *args])

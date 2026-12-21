@@ -17,7 +17,7 @@ every database it:
      ``docker exec`` into the per-task container, so the agent only sees
      paths under ``/workspace`` and only its own container's filesystem.
      The host process owns the LLM call but never executes agent-issued
-     work itself.
+     work itself. A separate submit tool records the final outcome.
   4. Streams the run, captures the trajectory, and writes
      ``codex/result.json`` plus ``codex/stats.json`` with the transcript,
      turn count, token usage, and final status.
@@ -31,14 +31,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import datetime
 import json
 import logging
-import os
+import posixpath
 import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +50,7 @@ from agents import (
     ApplyPatchOperation,
     ApplyPatchResult,
     ApplyPatchTool,
+    MaxTurnsExceeded,
     ModelSettings,
     Runner,
     ShellCallOutcome,
@@ -54,7 +58,10 @@ from agents import (
     ShellCommandRequest,
     ShellResult,
     ShellTool,
+    StopAtTools,
+    Usage,
     apply_diff,
+    function_tool,
 )
 
 AGENTS_DIR = Path(__file__).resolve().parents[1]
@@ -63,6 +70,7 @@ if str(AGENTS_DIR) not in sys.path:
 
 from common import (  # noqa: E402
     DestinationPreparationError,
+    Submission,
     adapt_prompt,
     destination_choices,
     get_destination,
@@ -101,6 +109,9 @@ NETWORK_NAME = "elt-docker_elt_network"
 CONTAINER_WORKDIR = "/workspace"
 DEFAULT_BASH_TIMEOUT_SEC = 600
 FILE_IO_TIMEOUT_SEC = 120
+MAX_SHELL_OUTPUT_CHARS = 16_000
+SHELL_TIMEOUT_GRACE_SEC = 0.25
+_SHELL_OUTPUT_OMITTED = "\n[... shell output shortened ...]\n"
 
 SYSTEM_PROMPT_TEMPLATE = """You are a data engineer skilled in databases, SQL, and building ELT pipelines.
 
@@ -119,12 +130,14 @@ This task is divided into two stages:
 TOOL USAGE:
   - shell: run shell commands inside the container — terraform, dbt, python,
     psql, plus everyday utilities (cat, ls, grep, find, rg, head, tail) for
-    reading and searching files.
+    reading and searching files. Request targeted output (relevant lines or
+    schema fields), and run long commands separately from other commands.
   - apply_patch: create, update, move, or delete files using the V4A diff
     format. Use this for all file edits.
 
-First, you should _always_ include a general thought about what you're going to do next.
-Then issue the corresponding tool call. Wait for the tool result before continuing with more discussion and commands.
+Use a tool in every turn. A progress message alone will pause work.
+Wait for the tool result before deciding the next step. Call submit on its
+own after verifying both stages or reaching a genuine blocker.
 """
 
 TASK_INSTRUCTION = """We're currently building the ELT pipeline using Airbyte Terraform and DBT. Here's the detailed instruction:
@@ -151,7 +164,7 @@ INSTRUCTIONS:
 4. Run the DBT Project: Execute `dbt run` to apply transformations and generate the final data models in Snowflake, fixing any errors reported by DBT.
 5. Terminate the Task: Terminate the task if all transformations align with data_model.yaml and the final tables in Snowflake are accurate and verified. Alternatively, terminate if you are unable to resolve the issues after multiple retries.
 
-When done (or giving up), print a single final line:
+Call submit with a message reporting the outcome:
     RESULT: SUCCESS   — pipeline built and final tables populated
     RESULT: FAIL: <short reason>
 """
@@ -181,6 +194,7 @@ def ensure_container(container_name: str, mnt_dir: Path) -> None:
         "--network", NETWORK_NAME,
         "-v", f"{mnt_abs}:{CONTAINER_WORKDIR}",
         "-w", CONTAINER_WORKDIR,
+        "-e", "DBT_LOG_PATH=/tmp/elt-dbt-logs",
         IMAGE_NAME,
         "sleep", "infinity",
     ])
@@ -203,14 +217,61 @@ def copy_initial_files(src: Path, dst: Path) -> None:
             shutil.copy2(item, target)
 
 
+@dataclass
+class _ShellCapture:
+    head: str = ""
+    tail: str = ""
+    length: int = 0
+
+    def add(self, text: str, limit: int) -> None:
+        self.length += len(text)
+        if limit:
+            self.head += text[:max(0, limit - len(self.head))]
+            self.tail = (self.tail + text)[-limit:]
+
+    def preview(self, limit: int) -> str:
+        if self.length <= limit:
+            return self.head
+        if limit <= len(_SHELL_OUTPUT_OMITTED) + 1:
+            return self.tail[-limit:] if limit else ""
+        keep = limit - len(_SHELL_OUTPUT_OMITTED)
+        prefix = keep // 2
+        return self.head[:prefix] + _SHELL_OUTPUT_OMITTED + self.tail[-(keep - prefix):]
+
+
+async def _capture_shell_stream(stream: asyncio.StreamReader, limit: int) -> _ShellCapture:
+    capture = _ShellCapture()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    while chunk := await stream.read(8192):
+        capture.add(decoder.decode(chunk), limit)
+    capture.add(decoder.decode(b"", final=True), limit)
+    return capture
+
+
+async def _capture_shell_output(proc: asyncio.subprocess.Process, limit: int) -> tuple[str, str]:
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout, stderr = await asyncio.gather(
+        _capture_shell_stream(proc.stdout, limit), _capture_shell_stream(proc.stderr, limit)
+    )
+    await proc.wait()
+    # Reserve room for diagnostics even when stdout alone would fill the response.
+    stderr_room = min(stderr.length, max(1, limit // 2)) if limit else 0
+    stdout_room = min(stdout.length, limit - stderr_room)
+    return stdout.preview(stdout_room), stderr.preview(limit - stdout_room)
+
+
 async def _docker_exec(
     container_name: str,
     argv: list[str],
     *,
     stdin_data: str | None = None,
-    timeout_sec: int = DEFAULT_BASH_TIMEOUT_SEC,
+    timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
+    output_limit: int | None = None,
 ) -> tuple[int, str, str]:
     """Run `argv` inside `container_name` via `docker exec`. Returns (rc, stdout, stderr)."""
+    if output_limit is not None and stdin_data is not None:
+        raise ValueError("bounded shell capture does not support stdin")
+    deadline = asyncio.get_running_loop().time() + timeout_sec
     flags = ["-w", CONTAINER_WORKDIR]
     if stdin_data is not None:
         flags.append("-i")
@@ -220,32 +281,35 @@ async def _docker_exec(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    try:
-        out_b, err_b = await asyncio.wait_for(
-            proc.communicate(stdin_data.encode("utf-8") if stdin_data is not None else None),
-            timeout=timeout_sec,
+    async def read_output() -> tuple[str, str]:
+        if output_limit is not None:
+            return await _capture_shell_output(proc, output_limit)
+        out, err = await proc.communicate(
+            stdin_data.encode("utf-8") if stdin_data is not None else None
         )
-    except asyncio.TimeoutError:
-        proc.kill()
+        return out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
+
+    try:
+        out, err = await asyncio.wait_for(
+            read_output(), timeout=max(0, deadline - asyncio.get_running_loop().time())
+        )
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
         await proc.communicate()
         raise
-    return (
-        proc.returncode if proc.returncode is not None else -1,
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
-    )
+    return proc.returncode if proc.returncode is not None else -1, out, err
 
 
 # ---------- Codex-native tools (closed over the per-task container) ----------
 
-def _enforce_workspace(path: str) -> str | None:
-    """Return None if `path` resolves under /workspace, else an error message."""
-    if not path.startswith("/"):
-        return f"path must be absolute, got: {path}"
-    real = os.path.normpath(path)
-    if real != CONTAINER_WORKDIR and not real.startswith(CONTAINER_WORKDIR + "/"):
-        return f"path must be under {CONTAINER_WORKDIR}, got: {path}"
-    return None
+def _workspace_patch_path(path: str) -> str:
+    """Resolve the SDK's relative or absolute path inside the container workspace."""
+    normalized = posixpath.normpath(posixpath.join(CONTAINER_WORKDIR, path))
+    if not normalized.startswith(CONTAINER_WORKDIR + "/"):
+        raise ValueError(f"file path must be under {CONTAINER_WORKDIR}, got: {path}")
+    return normalized
 
 
 def make_shell_tool(container_name: str) -> ShellTool:
@@ -259,25 +323,41 @@ def make_shell_tool(container_name: str) -> ShellTool:
     async def executor(req: ShellCommandRequest) -> ShellResult:
         action = req.data.action
         commands = list(action.commands)
-        timeout_sec = (
-            DEFAULT_BASH_TIMEOUT_SEC
-            if not action.timeout_ms
-            else max(1, int(action.timeout_ms / 1000))
+        timeout_sec = min(
+            DEFAULT_BASH_TIMEOUT_SEC,
+            max(0.001, action.timeout_ms / 1000) if action.timeout_ms else DEFAULT_BASH_TIMEOUT_SEC,
         )
+        output_limit = (
+            MAX_SHELL_OUTPUT_CHARS if action.max_output_length is None
+            else min(MAX_SHELL_OUTPUT_CHARS, max(0, action.max_output_length))
+        )
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + timeout_sec
         outputs: list[ShellCommandOutput] = []
-        for cmd in commands:
+        share, extra = divmod(output_limit, max(1, len(commands)))
+        for index, cmd in enumerate(commands):
+            limit = share + int(index < extra)
             try:
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
                 rc, out, err = await _docker_exec(
                     container_name,
-                    ["bash", "-lc", cmd],
-                    timeout_sec=timeout_sec,
+                    # Killing the docker client alone can leave a command running in
+                    # the container. Set an in-container backstop slightly later.
+                    [
+                        "timeout", "--kill-after=1s",
+                        f"{remaining + SHELL_TIMEOUT_GRACE_SEC:.3f}s", "bash", "-lc", cmd,
+                    ],
+                    timeout_sec=remaining,
+                    output_limit=limit,
                 )
             except asyncio.TimeoutError:
                 outputs.append(
                     ShellCommandOutput(
                         command=cmd,
                         stdout="",
-                        stderr=f"TIMEOUT after {timeout_sec}s",
+                        stderr=f"TIMEOUT: shell call exceeded {timeout_sec:g}s"[:limit],
                         outcome=ShellCallOutcome(type="timeout"),
                     )
                 )
@@ -291,7 +371,7 @@ def make_shell_tool(container_name: str) -> ShellTool:
                     outcome=ShellCallOutcome(type="exit", exit_code=rc),
                 )
             )
-        return ShellResult(output=outputs, max_output_length=action.max_output_length)
+        return ShellResult(output=outputs, max_output_length=output_limit)
 
     return ShellTool(executor=executor, environment={"type": "local"})
 
@@ -345,47 +425,38 @@ class ContainerApplyPatchEditor:
             raise RuntimeError(f"mv {src} -> {dst} failed (rc={rc}): {err.strip()}")
 
     async def create_file(self, op: ApplyPatchOperation) -> ApplyPatchResult:
-        bad = _enforce_workspace(op.path)
-        if bad:
-            return ApplyPatchResult(status="failed", output=bad)
         try:
+            path = _workspace_patch_path(op.path)
             text = apply_diff("", op.diff or "", mode="create")
-            await self._write(op.path, text)
+            await self._write(path, text)
         except Exception as e:
             return ApplyPatchResult(status="failed", output=f"create_file failed: {e}")
-        return ApplyPatchResult(status="completed", output=f"created {op.path}")
+        return ApplyPatchResult(status="completed", output=f"created {path}")
 
     async def update_file(self, op: ApplyPatchOperation) -> ApplyPatchResult:
-        bad = _enforce_workspace(op.path)
-        if bad:
-            return ApplyPatchResult(status="failed", output=bad)
-        if op.move_to is not None:
-            bad = _enforce_workspace(op.move_to)
-            if bad:
-                return ApplyPatchResult(status="failed", output=bad)
         try:
-            existing = await self._read(op.path)
+            path = _workspace_patch_path(op.path)
+            move_to = _workspace_patch_path(op.move_to) if op.move_to is not None else None
+            existing = await self._read(path)
             new_text = apply_diff(existing, op.diff or "")
-            await self._write(op.path, new_text)
-            if op.move_to and op.move_to != op.path:
-                await self._move(op.path, op.move_to)
+            await self._write(path, new_text)
+            if move_to is not None and move_to != path:
+                await self._move(path, move_to)
                 return ApplyPatchResult(
                     status="completed",
-                    output=f"updated and moved {op.path} -> {op.move_to}",
+                    output=f"updated and moved {path} -> {move_to}",
                 )
         except Exception as e:
             return ApplyPatchResult(status="failed", output=f"update_file failed: {e}")
-        return ApplyPatchResult(status="completed", output=f"updated {op.path}")
+        return ApplyPatchResult(status="completed", output=f"updated {path}")
 
     async def delete_file(self, op: ApplyPatchOperation) -> ApplyPatchResult:
-        bad = _enforce_workspace(op.path)
-        if bad:
-            return ApplyPatchResult(status="failed", output=bad)
         try:
-            await self._delete(op.path)
+            path = _workspace_patch_path(op.path)
+            await self._delete(path)
         except Exception as e:
             return ApplyPatchResult(status="failed", output=f"delete_file failed: {e}")
-        return ApplyPatchResult(status="completed", output=f"deleted {op.path}")
+        return ApplyPatchResult(status="completed", output=f"deleted {path}")
 
 
 def make_apply_patch_tool(container_name: str) -> ApplyPatchTool:
@@ -411,6 +482,8 @@ class TrajectoryRecorder:
         self.usage: dict[str, Any] | None = None
         self.is_error: bool = False
         self.final_text: str = ""
+        self.submission = Submission("submit")
+        self.combined_usage = Usage()
 
     @staticmethod
     def _safe_dump(obj: Any) -> Any:
@@ -532,6 +605,8 @@ class TrajectoryRecorder:
             usage_obj = None
         if usage_obj is None:
             return
+        self.combined_usage.add(usage_obj)
+        usage_obj = self.combined_usage
         snapshot: dict[str, Any] = {}
         for field in (
             "requests",
@@ -553,6 +628,56 @@ class TrajectoryRecorder:
 
 
 # ---------- the main loop ----------
+
+def build_agent(name, system_prompt, model, container_name, recorder):
+    @function_tool
+    def submit(message: str) -> str:
+        """Finish this task with a brief report of verified work or a blocker."""
+        recorder.submission.message = message
+        return message
+
+    return Agent(
+        name=name,
+        instructions=system_prompt,
+        tools=[*build_tools(container_name), submit],
+        tool_use_behavior=StopAtTools(stop_at_tool_names=["submit"]),
+        model=model,
+        model_settings=ModelSettings(),
+    )
+
+
+async def run_until_submitted(agent, recorder: TrajectoryRecorder, prompt: str, max_turns: int) -> None:
+    history = prompt
+    remaining = max_turns
+    while remaining > 0:
+        result = Runner.run_streamed(agent, input=history, max_turns=remaining)
+        progressed = False
+        try:
+            async for event in result.stream_events():
+                if event.type == "run_item_stream_event":
+                    item = event.item
+                    if item.type == "tool_call_output_item" and recorder._attr(item.raw_item, "type") in {
+                        "shell_call_output", "apply_patch_call_output",
+                    }:
+                        progressed = True
+                    recorder.record_run_item(item)
+        except MaxTurnsExceeded:
+            return
+        finally:
+            recorder.finalize_usage(result)
+        if recorder.submission.message is not None:
+            recorder.final_text = recorder.submission.message
+            return
+        remaining -= max(1, len(result.raw_responses))
+        if remaining <= 0:
+            return
+        follow_up = recorder.submission.follow_up(progressed=progressed)
+        if not follow_up:
+            return
+        # Preserve native shell/patch calls and outputs, including the original IDs.
+        history = [*result.to_input_list(), {"role": "user", "content": follow_up}]
+        recorder.turns.append({"type": "continuation", "text": follow_up})
+
 
 async def run_task(
     db: str,
@@ -637,17 +762,8 @@ async def _run_task_body(
         container_workdir=CONTAINER_WORKDIR,
     )
 
-    tools = build_tools(container_name)
-
-    agent = Agent(
-        name=f"codex-{db}",
-        instructions=system_prompt,
-        tools=tools,
-        model=model,
-        model_settings=ModelSettings(),
-    )
-
     recorder = TrajectoryRecorder()
+    agent = build_agent(f"codex-{db}", system_prompt, model, container_name, recorder)
     destination_name = get_destination(destination).display_name
     prompt = (
         f"Build the ELT pipeline for the `{db}` now. "
@@ -656,33 +772,12 @@ async def _run_task_body(
         f"{adapt_prompt(TASK_INSTRUCTION, destination)}"
     )
 
-    run_result: Any = None
     try:
-        run_result = Runner.run_streamed(agent, input=prompt, max_turns=max_turns)
-        async for event in run_result.stream_events():
-            etype = getattr(event, "type", "")
-            if etype == "run_item_stream_event":
-                try:
-                    recorder.record_run_item(event.item)
-                except Exception:
-                    logger.exception("recorder failed for item %r", event.item)
-            elif etype == "agent_updated_stream_event":
-                new_agent = getattr(event, "new_agent", None)
-                logger.debug("agent updated: %r", new_agent)
-            # raw_response_event tokens are noisy; ignore.
+        await run_until_submitted(agent, recorder, prompt, max_turns)
     except Exception as e:
         logger.exception("Codex session raised: %s", e)
         recorder.record_error(e)
     finally:
-        if run_result is not None:
-            try:
-                recorder.finalize_usage(run_result)
-            except Exception:
-                logger.exception("failed to read run usage")
-            if not recorder.final_text:
-                final = getattr(run_result, "final_output", None)
-                if final:
-                    recorder.final_text = str(final)
         stop_container(container_name)
 
     # Persist result.
@@ -691,7 +786,7 @@ async def _run_task_body(
         "instance_id": instance_id,
         "db": db,
         "model": model,
-        "finished": not recorder.is_error,
+        **recorder.submission.result(error=recorder.is_error),
         "num_turns": recorder.num_turns,
         "total_cost_usd": recorder.total_cost_usd,
         "usage": recorder.usage,

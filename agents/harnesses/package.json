@@ -1,0 +1,8 @@
+{
+  "name": "elt-duckdb-harnesses",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@openai/codex": "0.175.0"
+  }
+}

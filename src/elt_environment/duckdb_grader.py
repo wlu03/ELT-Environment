@@ -56,6 +56,11 @@ S3_MISSING_BUCKET = re.compile(
 class DbtReplayError(RuntimeError):
     """Hidden dbt execution could not produce a reliable grading result."""
 
+
+class DbtReplayMemoryError(DbtReplayError):
+    """DuckDB reported memory exhaustion in a structured dbt error event."""
+
+
 READ_WAREHOUSE = """
 import json
 import sys
@@ -159,8 +164,6 @@ def local_dbt_package(root: Path, project: Path, location: object) -> Path | Non
 
 
 def vendored_dbt_copies(project: Path, projects: set[Path], declaration: dict):
-
-
     reference = declaration.get("local") or declaration.get("package")
     if not isinstance(reference, str):
         return
@@ -226,10 +229,10 @@ def dbt_replay_status(result: subprocess.CompletedProcess) -> str:
         if info.get("level") in ("error", "fatal"):
             data = event.get("data")
             errors.append((info.get("name"), data if isinstance(data, dict) else {}, info.get("msg", "")))
-    if any(
-        DBT_RUNTIME_ERROR.search(str(data.get("exc") or data.get("msg") or message))
-        for _, data, message in errors
-    ):
+    messages = [str(data.get("exc") or data.get("msg") or message) for _, data, message in errors]
+    if result.returncode in (1, 2) and any("out of memory error:" in msg.casefold() for msg in messages):
+        return "memory_error"
+    if any(DBT_RUNTIME_ERROR.search(msg) for msg in messages):
         return "grader_error"
     if result.returncode == 0:
         return "success"
@@ -285,6 +288,10 @@ def run_dbt(storage: Path, root: Path, project: Path, population: str, *,
         )
         raise DbtReplayError from error
     status = dbt_replay_status(result)
+    if status == "memory_error":
+        log_dbt(population, "grader_error", error="duckdb_out_of_memory", memory_gb=memory_gb,
+                returncode=result.returncode, stdout=log_tail(result.stdout), stderr=log_tail(result.stderr))
+        raise DbtReplayMemoryError
     log_dbt(population, status, returncode=result.returncode,
             stdout=log_tail(result.stdout), stderr=log_tail(result.stderr))
     if status == "grader_error":
@@ -417,7 +424,6 @@ def invalid_s3_stream(
             ):
                 return True
     except (AirbyteError, KeyError, TypeError, AttributeError, ValueError, OSError, yaml.YAMLError):
-
         pass
     return False
 
@@ -451,7 +457,6 @@ def registered_submission(request: dict, runtime: dict, client: AirbyteClient, s
 
 @contextmanager
 def fresh_storage(storage: Path):
-
     with tempfile.TemporaryDirectory(dir=storage.parent, prefix="replay-") as scratch:
         storage.rename(Path(scratch) / "previous")
         storage.mkdir(mode=0o733)
@@ -547,7 +552,6 @@ def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> d
                         result = reward(False, 0.0)
                         result["metrics"]["s3_stream_configuration_error"] = 1.0
                         return result
-
                     print(f"Airbyte replay failed on {population}, job {error.job_id}", file=sys.stderr)
                     return {"label_valid": False, "reason_code": "airbyte_replay_incomplete"}
                 el = (storage / "warehouse.duckdb").is_file() and (

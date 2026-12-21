@@ -56,6 +56,7 @@ from openhands.sdk.event import (
     ObservationEvent,
 )
 from openhands.sdk.tool import Tool
+from openhands.sdk.tool.builtins import FinishAction, FinishObservation, FinishTool
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
 # Even though tool *execution* happens inside the container, the host still
@@ -68,7 +69,6 @@ import openhands.tools.terminal  # noqa: F401
 import openhands.tools.grep  # noqa: F401
 import openhands.tools.glob  # noqa: F401
 
-from openhands.sdk.context.condenser import LLMSummarizingCondenser
 
 AGENTS_DIR = Path(__file__).resolve().parents[1]
 if str(AGENTS_DIR) not in sys.path:
@@ -76,6 +76,7 @@ if str(AGENTS_DIR) not in sys.path:
 
 from common import (  # noqa: E402
     DestinationPreparationError,
+    Submission,
     adapt_prompt,
     destination_choices,
     get_destination,
@@ -109,11 +110,12 @@ logger.addHandler(_std)
 
 # ---------- constants ----------
 
-IMAGE_NAME = "elt-swe-openhands"
+IMAGE_NAME = "elt-swe-openhands:1.66.0"
 NETWORK_NAME = "elt-docker_elt_network"
 CONTAINER_WORKDIR = "/workspace"
 AGENT_SERVER_PORT = 18000  # host port; 8000 is taken by airbyte-abctl-control-plane
 AGENT_SERVER_READY_TIMEOUT_SEC = 120  # cold start ~10s; padded for slower hosts
+TERMINAL_OBSERVATION_WAIT_SECONDS = 120
 
 SYSTEM_PROMPT_TEMPLATE = """You are a data engineer skilled in databases, SQL, and building ELT pipelines.
 
@@ -131,8 +133,15 @@ This task is divided into two stages:
 2. Data Transformation – Using the DBT Project workflow for Snowflake.
 
 
-First, you should _always_ include a general thought about what you're going to do next.
-Then issue the corresponding tool call. Wait for the tool result before continuing with more discussion and commands.
+Use a tool in every turn. A progress message alone will pause work.
+Wait for the tool result before deciding the next step. Submit only through
+the finish tool after verifying both stages or reaching a genuine blocker.
+
+Use targeted file ranges, schema fields, or row previews so earlier tool
+results leave room for both stages. If you pipe a validation command through
+`head` or `tail`, preserve the command's failure status with `set -o pipefail`.
+If a terminal observation says a command is still running, poll it with an
+empty terminal command before retrying Terraform, dbt, or any other job.
 """
 
 TASK_INSTRUCTION = """We're currently building the ELT pipeline using Airbyte Terraform and DBT. Here's the detailed instruction:
@@ -159,7 +168,7 @@ INSTRUCTIONS:
 4. Run the DBT Project: Execute `dbt run` to apply transformations and generate the final data models in Snowflake, fixing any errors reported by DBT.
 5. Terminate the Task: Terminate the task if all transformations align with data_model.yaml and the final tables in Snowflake are accurate and verified. Alternatively, terminate if you are unable to resolve the issues after multiple retries.
 
-When done (or giving up), print a single final line:
+Call finish with a message reporting the outcome:
     RESULT: SUCCESS   — pipeline built and final tables populated
     RESULT: FAIL: <short reason>
 """
@@ -267,6 +276,10 @@ class TrajectoryRecorder:
         self.usage: dict[str, Any] | None = None
         self.is_error: bool = False
         self.final_text: str = ""
+        self.submission = Submission("finish")
+        self.finish_actions: dict[tuple[str, str], str] = {}
+        self.responses: set[str] = set()
+        self.observations = 0
 
     def _serialize(self, event: Event) -> dict[str, Any]:
         # Prefer pydantic dump where available; fall back to repr.
@@ -306,10 +319,16 @@ class TrajectoryRecorder:
 
     def record(self, event: Event) -> None:
         self.turns.append(self._serialize(event))
-        if isinstance(event, ActionEvent):
+        if isinstance(event, (ActionEvent, MessageEvent)) and event.source == "agent":
+            self.responses.add(event.llm_response_id or event.id)
+        if isinstance(event, ActionEvent) and event.source == "agent":
             self.num_turns += 1
+            if event.tool_name == FinishTool.name and isinstance(event.action, FinishAction):
+                self.finish_actions[event.id, event.tool_call_id] = event.action.message
 
         if isinstance(event, MessageEvent):
+            if event.source != "agent":
+                return
             text = ""
             msg = getattr(event, "message", None) or getattr(event, "llm_message", None)
             if msg is not None and getattr(msg, "content", None):
@@ -325,6 +344,15 @@ class TrajectoryRecorder:
             logger.debug("action:\n%s", txt)
             logger.info("action: %s", txt[:300])
         elif isinstance(event, ObservationEvent):
+            if event.tool_name == FinishTool.name and event.source == "environment":
+                key = (event.action_id, event.tool_call_id)
+                message = self.finish_actions.pop(key, None)
+                if (message is not None and isinstance(event.observation, FinishObservation)
+                        and not event.observation.is_error):
+                    self.submission.message = message
+                    self.final_text = self.submission.message
+            else:
+                self.observations += 1
             txt = self._observation_text(event)
             preview = txt.strip().replace("\n", " ⏎ ")[:500]
             logger.debug("observation:\n%s", txt)
@@ -337,6 +365,43 @@ class TrajectoryRecorder:
 
 
 # ---------- the main loop ----------
+
+def build_agent(model: str, api_key: str, system_prompt: str) -> Agent:
+    agent_llm = LLM(model=model, api_key=api_key, usage_id="agent")
+    return Agent(
+        llm=agent_llm,
+        include_default_tools=["FinishTool"],
+        tools=[
+            Tool(name="file_editor"),
+            Tool(
+                name="terminal",
+                params={"max_observation_wait_seconds": TERMINAL_OBSERVATION_WAIT_SECONDS},
+            ),
+            Tool(name="grep"),
+            Tool(name="glob"),
+        ],
+        system_prompt=system_prompt,
+        condenser=None,
+    )
+
+
+async def run_until_submitted(conversation, recorder: TrajectoryRecorder, prompt: str, max_turns: int) -> None:
+    """A normal SDK return can mean only that the agent stopped to send text."""
+    while True:
+        before = recorder.observations
+        conversation.send_message(Message(role="user", content=[TextContent(text=prompt)]))
+        await asyncio.to_thread(conversation.run)
+        if recorder.is_error or recorder.submission.message is not None:
+            return
+        # The coordinator also caps every actual model request, including condensation.
+        if len(recorder.responses) >= max_turns:
+            return
+        follow_up = recorder.submission.follow_up(progressed=recorder.observations > before)
+        if follow_up is None:
+            return
+        prompt = follow_up
+        logger.info("OpenHands returned without finish, continuing the same conversation")
+
 
 async def run_task(
     db: str,
@@ -441,26 +506,7 @@ async def _run_task_body(
         network=NETWORK_NAME,
         container_workdir=CONTAINER_WORKDIR,
     )
-    # The agent and the condenser each register their LLM in the agent-server's
-    # LLM registry. Distinct `usage_id`s are required — sharing the default
-    # makes the second registration fail with "Usage ID 'default' already
-    # exists in registry."
-    agent_llm = LLM(model=model, api_key=api_key, usage_id="agent")
-    condenser_llm = LLM(model=model, api_key=api_key, usage_id="condenser")
-
-    # All four tools execute inside the container, sandboxed to /workspace
-    # by the bind-mount. There is no host-side execute_bash exposed.
-    agent = Agent(
-        llm=agent_llm,
-        tools=[
-            Tool(name="file_editor"),
-            Tool(name="terminal"),
-            Tool(name="grep"),
-            Tool(name="glob"),
-        ],
-        system_prompt=system_prompt,
-        condenser=LLMSummarizingCondenser(llm=condenser_llm, max_size=240, keep_first=4)
-    )
+    agent = build_agent(model, api_key, system_prompt)
 
     recorder = TrajectoryRecorder()
 
@@ -491,19 +537,16 @@ async def _run_task_body(
     )
 
     try:
-        conversation.send_message(
-            Message(role="user", content=[TextContent(text=prompt)])
-        )
-        # `Conversation.run()` is synchronous in the SDK; offload so we don't
-        # block the event loop.
-        await asyncio.to_thread(conversation.run)
+        # The remote server otherwise spends a model request naming the session.
+        conversation.set_title(f"ELT {db}")
+        await run_until_submitted(conversation, recorder, prompt, max_turns)
     except Exception as e:
         logger.exception("OpenHands session raised: %s", e)
         recorder.is_error = True
         recorder.final_text = f"ERROR: {e}"
     finally:
         # Pull cost/usage off the conversation stats. Cost lives on each
-        # per-usage_id Metrics (we register two: "agent" and "condenser");
+        # per-usage_id Metrics;
         # ConversationStats.get_combined_metrics() sums them.
         try:
             stats = conversation.conversation_stats
@@ -526,7 +569,7 @@ async def _run_task_body(
         "instance_id": instance_id,
         "db": db,
         "model": model,
-        "finished": not recorder.is_error,
+        **recorder.submission.result(error=recorder.is_error),
         "num_turns": recorder.num_turns,
         "total_cost_usd": recorder.total_cost_usd,
         "usage": recorder.usage,

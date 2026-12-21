@@ -243,7 +243,14 @@ class Spider_Agent_Env(gym.Env):
         return observation, done
     
     def _handle_observation(self, observation):
-        max_length = MAX_OBS_LENGTH  
+        import sys
+        trace = sys.modules.get("pilot_trace")
+        max_length = MAX_OBS_LENGTH
+        if trace:
+            trace.emit("tool_outputs", stage="native", output=observation, source="spider")
+            if len(observation)>max_length:
+                trace.emit("context_events", kind="spider_truncation",
+                           original_chars=len(observation), retained_chars=max_length)
         if len(observation) > max_length:
             truncated_observation = observation[:max_length] + "\n[Observation too long, truncated; Try other commands to get the left part.]"
             return truncated_observation

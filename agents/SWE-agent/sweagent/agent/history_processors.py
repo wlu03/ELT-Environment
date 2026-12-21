@@ -72,6 +72,13 @@ class LastNObservations(BaseModel):
                 ), f"Expected observation for dropped entry, got: {data['message_type']}"
                 data["content"] = f'Old environment output: ({len(entry["content"].splitlines())} lines omitted)'
                 new_history.append(data)
+        import sys
+        trace = sys.modules.get("pilot_trace")
+        if trace:
+            trace.emit("messages",stage="before_native",messages=history)
+            changed=[i for i,(a,b) in enumerate(zip(history,new_history)) if a!=b]
+            if changed:
+                trace.emit("context_events",kind="swe_mask",indices=changed,keep=self.n)
         return new_history
 
 
