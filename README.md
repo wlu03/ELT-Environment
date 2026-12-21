@@ -5,6 +5,8 @@ for the matching original-harness control and how to compare results.
 
 Run ELT-Bench agents with a model served by Tinker and train on multi-turn trajectories.
 
+[Run one Airbyte grader per worker](docs/worker-graders/README.md) for parallel pilot grading.
+
 ## Setup
 
 1. Keep `ELT-taskgen` in the same root directory as `ELT-Environment`, then install the dependencies

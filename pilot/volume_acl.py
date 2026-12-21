@@ -1,20 +1,32 @@
 """Grant each pilot DuckDB writer access to the attempt's file without changing its contents."""
 
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
 from pathlib import Path
-import subprocess, os, time, stat, json, re
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from elt_environment.grader_worker import GraderWorker
 
 host = Path.home() / ".airbyte/abctl/data/elt-environment-duckdb"
-out = Path("results/harness-tax-wosum/pilot/after")
+out = Path(os.getenv("ELT_PILOT_RESULTS", "results/harness-tax-wosum/pilot/after"))
 seen = set()
 while True:
     for meta in (out / "trajectories").glob("*/*/repeat-01/metadata.json"):
         if (meta.parent / "result.json").exists():
             continue
 
-        ns = json.loads(meta.read_text())["namespace"]
+        record = json.loads(meta.read_text())
+        ns = record["namespace"]
         if not re.fullmatch("pw[0-9a-f]{10}", ns):
             continue
-        path = host / ("elt-bench-rerun-" + ns)
+        slot = record.get("grader_worker")
+        base = GraderWorker(slot).storage if slot else host
+        path = base / ("elt-bench-rerun-" + ns)
         if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid():
             continue
         for d in path.iterdir():

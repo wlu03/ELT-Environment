@@ -4,8 +4,12 @@ import csv, fcntl, hashlib, json, os, shutil, subprocess, sys, time, uuid
 from pathlib import Path
 import psutil
 from elt_environment.pilot_trace import redact
+from elt_environment.grader_worker import WORKER_ENV, configured_workers, available_worker
 
-root = Path("results/harness-tax-wosum/pilot/after").resolve()
+workers = configured_workers()
+if WORKER_ENV in os.environ:
+    raise ValueError("Configure ELT_GRADER_WORKERS on the queue, not an individual worker")
+root = Path(os.getenv("ELT_PILOT_RESULTS", "results/harness-tax-wosum/pilot/after")).resolve()
 study = Path(".state/study").resolve()
 GiB = 1024**3
 reserve = max(4 * GiB, psutil.virtual_memory().total * 0.10)
@@ -58,22 +62,30 @@ def check():
         == manifest["selection_sha256"]
     )
     assert os.environ["ELT_PILOT_MODEL"] == "thinkingmachines/Inkling-2-Mini:peft:65536:free"
-    node = docker(
-        "exec", "airbyte-abctl-control-plane", "ctr", "-n", "k8s.io", "images", "ls", "-q"
-    ).splitlines()
+    from connectors import versions
+
     errors = []
-    for img in (
-        "local/elt-pilot-file:0.6.0-ca-temporal1",
-        "local/elt-destination-duckdb:0.6.0-state-alias-bounded-v4",
-        "local/elt-source-postgres:3.8.5-bounded-fetch",
-    ):
-        if not any(i.removeprefix("docker.io/") == img for i in node):
-            errors.append(img)
-    for port in (8000, 8006):
-        try:
-            socket.create_connection(("localhost", port), 3).close()
-        except OSError:
-            errors.append(f"localhost:{port}")
+    for worker in workers or (None,):
+        if worker:
+            from worker_graders import health
+            health(worker)
+        node = docker(
+            "exec", worker.node if worker else "airbyte-abctl-control-plane", "ctr", "-n", "k8s.io", "images", "ls", "-q"
+        ).splitlines()
+        for img in (
+            "local/elt-pilot-file:0.6.0-ca-temporal1",
+            "local/elt-destination-duckdb:0.6.0-state-alias-bounded-v4",
+            "local/elt-source-postgres:3.8.5-bounded-fetch",
+        ):
+            if not any(i.removeprefix("docker.io/") == img for i in node):
+                errors.append(img)
+        for port in ((worker.api_port, worker.gateway_port) if worker else (8000, 8006)):
+            try:
+                socket.create_connection(("localhost", port), 3).close()
+            except OSError:
+                errors.append(f"localhost:{port}")
+        if any(c["installed"] != c["required"] for c in versions(worker=worker).values()):
+            raise SystemExit("Connector version mismatch")
     for agent in manifest["harnesses"]:
         cfg = AgentConfig(agent=agent)
         image = agent_image(cfg, "duckdb")
@@ -81,10 +93,6 @@ def check():
             errors.append(image)
     if errors:
         raise SystemExit("Missing pilot dependencies: " + ", ".join(sorted(set(errors))))
-    from connectors import versions
-
-    if any(c["installed"] != c["required"] for c in versions().values()):
-        raise SystemExit("Connector version mismatch")
     if "--check" in sys.argv:
         return
     gate = read(root / "validation/logging_validation.json")
@@ -96,7 +104,12 @@ def check():
     if manifest["execution_commit"] not in (None, commit):
         raise RuntimeError("Execution commit changed")
     subprocess.run(["git", "diff", "--quiet", "HEAD"], check=True)
-    manifest["execution_commit"] = commit
+    mode = "per-worker" if workers else "shared"
+    prior_mode = manifest.get("grading_mode", "shared" if manifest["execution_commit"] else mode)
+    if prior_mode != mode or (workers and not manifest.get("grading_mode") and
+                               any(root.glob("trajectories/*/*/repeat-01/metadata.json"))):
+        raise RuntimeError("Cannot mix shared and worker-local grading in one matrix")
+    manifest.update(execution_commit=commit, grading_mode=mode, grader_workers=len(workers))
     write(root / "manifest.json", manifest)
     schedule(manifest)
 
@@ -148,7 +161,7 @@ def result(folder, code):
     return "success" if measured.get("full_reward_rate") == 1 else "incorrect_submission"
 
 
-def launch(pair, folder):
+def launch(pair, folder, grader=None):
     a, t = pair
     folder.mkdir(parents=True, exist_ok=False)
     (folder / "submission").mkdir()
@@ -175,9 +188,12 @@ def launch(pair, folder):
         "--output",
         str(folder / "evaluation"),
     ]
+    env = dict(os.environ, ELT_PILOT_TRACE=str(folder), ELT_PILOT_EXPLICIT_FINISH="1")
+    if grader:
+        env.update(grader.environment())
     with (folder / "stdout.log").open("x") as out, (folder / "stderr.log").open("x") as err:
         proc = subprocess.Popen(
-            cmd, env=dict(os.environ, ELT_PILOT_TRACE=str(folder), ELT_PILOT_EXPLICIT_FINISH="1"), stdout=out, stderr=err
+            cmd, env=env, stdout=out, stderr=err
         )
     meta = dict(
         harness=a,
@@ -188,6 +204,8 @@ def launch(pair, folder):
         started=time.time(),
         peak_ram=0,
     )
+    if grader:
+        meta.update(grader_worker=grader.number, grader_node=grader.node)
     write(folder / "metadata.json", meta, True)
     return proc, meta
 
@@ -204,14 +222,18 @@ def monitor(folder, meta):
     containers = []
     for row in docker("ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}").splitlines():
         cid, name = row.split()
-        if not name.startswith(tuple(names)):
+        if name != meta.get("grader_node") and not name.startswith(tuple(names)):
             continue
         path = Path("/sys/fs/cgroup/system.slice") / f"docker-{cid}.scope"
         try:
             ram = int((path / "memory.current").read_text())
-            peak = (
-                int((path / "memory.peak").read_text()) if (path / "memory.peak").exists() else ram
-            )
+            if name == meta.get("grader_node"):
+                # The node outlives this attempt. Do not assign its lifetime peak to every run.
+                peak = meta["grader_peak_sampled_bytes"] = max(meta.get("grader_peak_sampled_bytes", 0), ram)
+            else:
+                peak = (
+                    int((path / "memory.peak").read_text()) if (path / "memory.peak").exists() else ram
+                )
             cpu = int((path / "cpu.stat").read_text().split()[1])
         except OSError:
             continue
@@ -227,12 +249,31 @@ def monitor(folder, meta):
         containers.append(sample)
         append("container_metrics", sample)
     meta["peak_ram"] = max(meta["peak_ram"], sum(c["peak_bytes"] for c in containers))
+    if "grader_node" in meta:
+        task_peak = sum(c["peak_bytes"] for c in containers if c["name"] != meta["grader_node"])
+        meta["task_peak_bytes"] = max(meta.get("task_peak_bytes", 0), task_peak)
     with (folder / "resource_usage.jsonl").open("a") as f:
         f.write(json.dumps(dict(timestamp=time.time(), containers=containers)) + "\n")
 
 
 def disk_pressure():
     return shutil.disk_usage("/").free < 9 * GiB
+
+
+def worker_capacity(cap, slots, pressure=Path("/proc/pressure/io")):
+    """Limit new admissions during sustained system-wide I/O stalls. Never cancel active tasks."""
+    if not slots:
+        return cap
+    cap = min(cap, len(slots))
+    try:
+        for line in pressure.read_text().splitlines():
+            if line.startswith("full "):
+                fields = dict(field.split("=", 1) for field in line.split()[1:])
+                if float(fields["avg60"]) >= 10:
+                    return min(cap, 1)
+    except (OSError, ValueError, KeyError):
+        pass  # The normal load, free disk and RAM checks still run without Linux PSI.
+    return cap
 
 
 def schedule(manifest):
@@ -296,6 +337,7 @@ def schedule(manifest):
         preflight = len(done) < 11
         gate = read(root / "validation/logging_validation.json")
         cap = gate.get("preflight_cap", 1) if preflight else gate.get("validated_capacity", 0)
+        cap = worker_capacity(cap, workers)
         if cap and (
             vm.available < reserve + 12 * GiB
             or disk_pressure()
@@ -311,8 +353,10 @@ def schedule(manifest):
         pending = [k for k in paths if k not in done and k not in active]
         available = vm.available - reserve
         disk = shutil.disk_usage("/").free
+        # Warm control planes are already included in vm.available.
         cost = {
-            a: max([r["peak_ram"] for r in done.values() if r["harness"] == a] + [6 * GiB]) * 1.25
+            a: max([r.get("task_peak_bytes", r["peak_ram"]) for r in done.values()
+                    if r["harness"] == a] + [6 * GiB]) * 1.25
             for a in manifest["harnesses"]
         }
         if (
@@ -324,7 +368,10 @@ def schedule(manifest):
             and shutil.disk_usage(root).free > 10 * GiB
         ):
             k = pending.pop(0)
-            active[k] = launch(k, paths[k])
+            grader = available_worker(workers, active) if workers else None
+            if workers and grader is None:
+                raise RuntimeError("No unassigned grader. Refusing shared fallback.")
+            active[k] = launch(k, paths[k], grader)
         successes = sum(r["status"] == "success" for r in done.values())
         elapsed = time.time() - start
         state = dict(

@@ -30,6 +30,7 @@ from elt_bench_sources import check_task, load_task, stage_sources
 from elt_environment.agent_worker import DUCKDB_AGENTS
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.duckdb_grader import settle_jobs
+from elt_environment.grader_worker import current_worker
 from elt_environment.elt_bench_grader import (
     DBT_UTILS_PATH, ELT_BENCH_GRADER_VERSION, copy_dbt_utils, mart_queries,
 )
@@ -44,7 +45,8 @@ from elt_taskgen.runtime.source_environment import SourceEnvironment, _compose_d
 
 BENCH = ENVIRONMENT.parent / "ELT-Bench"
 STATE = ENVIRONMENT / ".state/elt-bench-100"
-AIRBYTE = "airbyte-abctl-control-plane"
+WORKER = current_worker()
+AIRBYTE = WORKER.node if WORKER else "airbyte-abctl-control-plane"
 DUCKDB_IMAGE_TAG = "0.6.0-state-alias-bounded-v4"
 
 
@@ -250,7 +252,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
         config, manifest = stage_sources(task, database, database_names, api_archive, seed,
                                          bench_runtime.hosts)
         source, network = prepare_sources(root, release, config, manifest, task.name, bench_runtime)
-        shared = read(TASKGEN / "secrets/airbyte-gateway.json")
+        shared = read(WORKER.gateway_credentials if WORKER else TASKGEN / "secrets/airbyte-gateway.json")
         scoped = BasicCredential("airbyte", secrets.token_urlsafe(32))
         relay = source.project + "-relay"
         server = gateway = None
@@ -274,6 +276,9 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                 airbyte_directory=bench_runtime.airbyte_directory,
                 development_receipt=development_receipt,
             )
+            if WORKER:
+                # The pinned GatewayBridge defaults to port 8006. Route before serving any requests.
+                gateway._host, gateway._port = "127.0.0.1", WORKER.gateway_port
             server = ThreadingHTTPServer((os.getenv("ELT_PILOT_BRIDGE","127.0.0.1"), 0), make_handler(gateway))
             Thread(target=server.serve_forever, daemon=True).start()
             verify_airbyte_gateway(server, scoped, workspace)
@@ -324,7 +329,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             finally:
                 try:
                     subprocess.run(["docker", "rm", "-f", relay], capture_output=True, timeout=25)
-                    source.stop()
+                    source.stop(airbyte_container=AIRBYTE)
                 finally:
                     client.delete_workspace(workspace)
 
@@ -428,8 +433,8 @@ def main():
                 parser.error("The saved suite uses another grader, agent or model. Use a fresh --output.")
         if not args.smoke and not inkling_tokenizer_ready(model):
             parser.error(f"{model} requires Cookbook support for the H200k tokenizer.")
-        url = environment_variables()["AIRBYTE_HARNESS_URL"]
-        credentials = TASKGEN / "secrets/airbyte-base.json"
+        url = WORKER.api if WORKER else environment_variables()["AIRBYTE_HARNESS_URL"]
+        credentials = WORKER.credentials if WORKER else TASKGEN / "secrets/airbyte-base.json"
         creds = read(credentials)
         client = ReplayAirbyteClient(url, token_provider=access_token_provider(
             url, creds["client_id"], creds["client_secret"],
@@ -489,4 +494,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if WORKER:
+        with WORKER.claim():
+            WORKER.verify()
+            main()
+    else:
+        main()

@@ -1,15 +1,19 @@
 """Coordinate capacity and retry safe requests on the shared Airbyte worker."""
 
-from contextlib import contextmanager
 import fcntl
-from pathlib import Path
 import time
+from contextlib import contextmanager
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 from elt_taskgen.runtime.airbyte import AirbyteClient, AirbyteError
 
+from elt_environment.grader_worker import current_worker
 
-LOCAL_AIRBYTE_ROOT = Path.home() / ".airbyte/abctl/data/elt-environment-duckdb"
+_worker = current_worker()
+LOCAL_AIRBYTE_ROOT = (
+    _worker.storage if _worker else Path.home() / ".airbyte/abctl/data/elt-environment-duckdb"
+)
 
 
 @contextmanager
@@ -40,6 +44,10 @@ class ReplayAirbyteClient(AirbyteClient):
                 cause = error.__cause__
                 if method == "DELETE" and isinstance(cause, HTTPError) and cause.code == 404:
                     return {}
-                if method not in {"GET", "DELETE"} or attempt == 2 or not is_transient_airbyte_error(error):
+                if (
+                    method not in {"GET", "DELETE"}
+                    or attempt == 2
+                    or not is_transient_airbyte_error(error)
+                ):
                     raise
-                time.sleep(2 ** attempt)
+                time.sleep(2**attempt)
