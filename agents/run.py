@@ -10,10 +10,10 @@ from pathlib import Path
 
 AGENTS_DIR = Path(__file__).resolve().parent
 RUNNERS = {
-    "codex": AGENTS_DIR / "codex_agent/run.py",
-    "claude": AGENTS_DIR / "claude_agent/run.py",
+    "codex": AGENTS_DIR / "codex-agent/run.py",
+    "claude": AGENTS_DIR / "claude-agent/run.py",
     "openhands": AGENTS_DIR / "openhands/run.py",
-    "swe": AGENTS_DIR / "SWE-agent/run_elt.py",
+    "swe": AGENTS_DIR / "swe-agent/run_elt.py",
 }
 DESTINATIONS = ("snowflake", "databricks", "redshift")
 

@@ -4,7 +4,7 @@ prepare_destination wraps every preparation failure in
 DestinationPreparationError, and each runner propagates it before copying
 seed files, starting a container, or opening an agent session.
 
-Run from the ELT-Bench repository root:
+Run from the ELT-Environment repository root:
 
     python3 -m unittest discover -s agents/tests -v
 
@@ -121,12 +121,12 @@ class RunnerAbortsBeforeSessionTest(unittest.TestCase):
     def test_codex_runner_aborts_before_session(self):
         self._import_or_skip("agents")
         self._assert_runner_fails_closed(
-            AGENTS_DIR / "codex_agent" / "run.py", "elt_bench_codex_runner"
+            AGENTS_DIR / "codex-agent" / "run.py", "elt_bench_codex_runner"
         )
 
     def test_codex_patch_uses_the_workspace_relative_path(self):
         self._import_or_skip("agents")
-        runner = load_module(AGENTS_DIR / "codex_agent/run.py", "elt_codex_path_test")
+        runner = load_module(AGENTS_DIR / "codex-agent/run.py", "elt_codex_path_test")
         editor = runner.ContainerApplyPatchEditor("not-a-real-container")
         with mock.patch.object(editor, "_write", new_callable=mock.AsyncMock) as write:
             result = asyncio.run(editor.create_file(SimpleNamespace(path="elt/model.sql", diff="+select 42\n")))
@@ -140,7 +140,7 @@ class RunnerAbortsBeforeSessionTest(unittest.TestCase):
     def test_claude_runner_aborts_before_session(self):
         self._import_or_skip("claude_agent_sdk")
         self._assert_runner_fails_closed(
-            AGENTS_DIR / "claude_agent" / "run.py", "elt_bench_claude_runner"
+            AGENTS_DIR / "claude-agent" / "run.py", "elt_bench_claude_runner"
         )
 
     def test_openhands_runner_aborts_before_session(self):

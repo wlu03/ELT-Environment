@@ -5,7 +5,7 @@ evaluation/db_connectors.py address the configured names without quotes.
 These tests prove all three renderings resolve to the same object for the
 real committed corpus, without any cloud credentials, docker, or network.
 
-Run from the ELT-Bench repository root:
+Run from the ELT-Environment root with ELT-Bench alongside it:
 
     python3 -m unittest discover -s agents/tests -v
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 AGENTS_DIR = Path(__file__).resolve().parents[1]
-REPO_ROOT = AGENTS_DIR.parent
+BENCH_ROOT = AGENTS_DIR.parents[1] / "ELT-Bench"
 if str(AGENTS_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTS_DIR))
 
@@ -50,7 +50,7 @@ def load_db_connectors():
             inserted_pandas_stub = True
     try:
         return load_module(
-            REPO_ROOT / "evaluation" / "db_connectors.py",
+            BENCH_ROOT / "evaluation" / "db_connectors.py",
             "elt_bench_evaluation_db_connectors",
         )
     finally:
@@ -63,7 +63,7 @@ class SnowflakeIdentifierNormalizationTest(unittest.TestCase):
         db_connectors = load_db_connectors()
         connector = db_connectors.SnowflakeConnector({})
         config_paths = sorted(
-            (REPO_ROOT / "elt-bench" / "snowflake").glob("*/config.yaml")
+            (BENCH_ROOT / "elt-bench" / "snowflake").glob("*/config.yaml")
         )
         self.assertTrue(config_paths, "no committed snowflake configs found")
         for config_path in config_paths:
@@ -91,7 +91,7 @@ class SnowflakeIdentifierNormalizationTest(unittest.TestCase):
 
         table_keys = set(
             json.loads(
-                (REPO_ROOT / "evaluation" / "table.json").read_text(
+                (BENCH_ROOT / "evaluation" / "table.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -100,7 +100,7 @@ class SnowflakeIdentifierNormalizationTest(unittest.TestCase):
                           "redshift": "schema"}
         for destination, field in namespace_field.items():
             config_paths = sorted(
-                (REPO_ROOT / "elt-bench" / destination).glob("*/config.yaml")
+                (BENCH_ROOT / "elt-bench" / destination).glob("*/config.yaml")
             )
             self.assertTrue(
                 config_paths, f"no committed {destination} configs found"

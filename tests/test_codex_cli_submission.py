@@ -3,15 +3,17 @@
 import importlib.util
 import json
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
-path = Path(__file__).resolve().parents[1] / "agents/harnesses/run.py"
-spec = importlib.util.spec_from_file_location("shortlist_runner", path)
+agents = Path(__file__).resolve().parents[1] / "agents"
+spec = importlib.util.spec_from_file_location("codex_cli_runner", agents / "codex-cli/run.py")
 runner = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runner)
+with patch.object(sys, "path", [str(agents), *sys.path]):
+    spec.loader.exec_module(runner)
 
 
 def events(thread, *items):
