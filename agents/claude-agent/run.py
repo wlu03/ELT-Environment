@@ -23,7 +23,7 @@ in `../../elt-bench/`. For every database it:
 
 Usage:
     export ANTHROPIC_API_KEY=...           # passed into the container
-    docker build -t elt-swe-claude agents/claude_agent/elt-swe-claude
+    docker build -t elt-swe-claude agents/claude-agent/elt-swe-claude
     python run.py --destination databricks --suffix eltbench --model claude-opus-4-7
 """
 

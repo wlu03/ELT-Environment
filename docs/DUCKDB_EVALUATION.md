@@ -17,8 +17,8 @@ Each worker can reuse a dedicated Airbyte instance between tasks.
 
 ```bash
 docker build -t elt-swe-duckdb \
-  -f agents/SWE-agent/docker/elt-swe/DuckDB.Dockerfile \
-  agents/SWE-agent/docker/elt-swe
+  -f agents/swe-agent/docker/elt-swe/DuckDB.Dockerfile \
+  agents/swe-agent/docker/elt-swe
 ```
 
 To use the Claude Agent SDK with the same DuckDB evaluator, install the
@@ -26,13 +26,13 @@ Claude SDK requirements in the agent worker environment and build the
 Claude Code and DuckDB images.
 
 ```bash
-docker build -t elt-swe-claude agents/claude_agent/elt-swe-claude
-docker build -t elt-claude-duckdb -f agents/claude_agent/elt-swe-claude/DuckDB.Dockerfile agents
+docker build -t elt-swe-claude agents/claude-agent/elt-swe-claude
+docker build -t elt-claude-duckdb -f agents/claude-agent/elt-swe-claude/DuckDB.Dockerfile agents
 ```
 
 For OpenHands, build the [1.66.0 worker and versioned images](../agents/openhands/README.md#setup).
 For Pi, mini-SWE, OpenCode, Codex CLI, Deep Agents and MiniMax Code, follow the
-[shared image setup](../agents/harnesses/README.md#build-and-verify).
+[shared image setup](../agents/common/README.md#build-and-verify).
 
 Use the patched DuckDB destination for sources that emit global checkpoints,
 including MongoDB.

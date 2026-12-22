@@ -5,6 +5,7 @@ from pathlib import Path
 import psutil
 from connectors import versions
 from run import root, read, write, docker, study, reserve, GiB
+from elt_environment.agent_worker import SHORTLIST_AGENTS
 from elt_environment.runner import AGENTS, AgentConfig, agent_image
 from elt_environment.probe import ProbeConfig
 
@@ -15,7 +16,7 @@ AUDIT = {
         "Stop overflow and preserve history on other retries. Log pre-cap observations.",
     ),
     "swe": (
-        "agents/SWE-agent/config/elt_fc.yaml",
+        "agents/swe-agent/config/elt_fc.yaml",
         "LastNObservations masks older non-demo observations except the first, with tag overrides. n=25.",
         "Keep processor. Record native history and masked indices. Check runtime LiteLLM request.",
     ),
@@ -35,32 +36,32 @@ AUDIT = {
         "Set DISABLE_AUTO_COMPACT and DISABLE_COMPACT. Runtime enforcement unverified.",
     ),
     "pi": (
-        "agents/harnesses/run.py",
+        "agents/pi/run.py",
         "Pi 1.8.0 compaction reserve did not disable compaction.",
         "Set compaction.enabled=false. AgentSession._checkCompaction returns early when disabled.",
     ),
     "mini-swe": (
-        "agents/harnesses/run.py",
+        "agents/mini-swe/run.py",
         "mini-SWE-agent 2.4.6 DefaultAgent and LocalEnvironment with native templates.",
         "No explicit summary in launcher. Inspect SDK history and observation excerpts.",
     ),
     "opencode": (
-        "agents/harnesses/run.py",
+        "agents/opencode/run.py",
         "OpenCode 2.4.6 background compaction disabled, auto default unspecified.",
         "Disable both auto and background. Both keys present in pinned ConfigCompaction.Info schema.",
     ),
     "codex-cli": (
-        "agents/harnesses/run.py",
+        "agents/codex-cli/run.py",
         "Threshold was 85 percent of available input. Remote compaction unsupported.",
         "Set signed 64-bit maximum threshold. Check for SDK clamping and forced compaction.",
     ),
     "deep-agents": (
-        "agents/harnesses/run.py",
+        "agents/deep-agents/run.py",
         "Deep Agents 0.7.46 creates summarization middleware. Oversized outputs offload to files.",
         "Exclude SummarizationMiddleware via harness profile. Keep 120000-byte shell backend and native offload.",
     ),
     "minimax-code": (
-        "agents/harnesses/run.py",
+        "agents/minimax-code/run.py",
         "MiniMax Code 0.8.5 has local automatic and overflow recovery compaction.",
         "Pinned 0.8.5 clips custom thresholds. Patch the single automatic shouldStart predicate and fail the image build on source drift. Verify runtime separately.",
     ),
@@ -82,6 +83,12 @@ def main():
             image=img,
             image_id=docker("images", "--no-trunc", "-q", img) or None,
         )
+        if a in SHORTLIST_AGENTS:
+            helper = Path("agents/common/duckdb_client.py")
+            data[a]["shared_client"] = {
+                "path": str(helper),
+                "sha256": hashlib.sha256(helper.read_bytes()).hexdigest(),
+            }
         write(cfg / "harness_configs" / (a + ".json"), data[a])
     write(cfg / "context_management_audit.json", data)
     c = ProbeConfig()

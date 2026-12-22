@@ -16,7 +16,7 @@ import yaml
 from elt_environment.agent_worker import configure_claude_duckdb
 
 
-RUNNER = Path(__file__).resolve().parents[1] / "agents" / "claude_agent" / "run.py"
+RUNNER = Path(__file__).resolve().parents[1] / "agents" / "claude-agent" / "run.py"
 
 
 def load_runner():

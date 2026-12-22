@@ -20,12 +20,14 @@ import urllib.request
 from pathlib import Path
 from tempfile import TemporaryFile
 
+SHORTLIST_AGENTS = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents", "minimax-code")
 FOLDERS = {
     "spider": "spider-agent",
-    "swe": "SWE-agent",
-    "codex": "codex_agent",
-    "claude": "claude_agent",
+    "swe": "swe-agent",
+    "codex": "codex-agent",
+    "claude": "claude-agent",
     "openhands": "openhands",
+    **{agent: agent for agent in SHORTLIST_AGENTS},
 }
 
 SWE_STARTUP_FAILURES = frozenset({
@@ -37,7 +39,6 @@ SWE_SHELL_RECOVERY_FAILED = "swe_shell_recovery_failed"
 SWE_TOOL_STATE_FAILED = "swe_tool_state_failed"
 SWE_RUNTIME_FAILURES = frozenset({SWE_SHELL_RECOVERY_FAILED, SWE_TOOL_STATE_FAILED})
 PRIVATE_SDK_DOCKER_FLAGS = ("--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only")
-SHORTLIST_AGENTS = ("pi", "mini-swe", "opencode", "codex-cli", "deep-agents", "minimax-code")
 DUCKDB_AGENTS = ("swe", "openhands", "claude", "codex", "spider", *SHORTLIST_AGENTS)
 SHORTLIST_IMAGE = "elt-duckdb-shortlist:20261208"
 MINIMAX_CODE_IMAGE = "elt-minimax-code-duckdb:0.8.5"
@@ -243,7 +244,7 @@ def run_spider(spec: dict, root: Path):
 
     module.call_llm = call_llm
     sys.modules[module.__name__] = module
-    sys.path.insert(0, str(root / "spider-agent"))
+    sys.path.insert(0, str(root / FOLDERS["spider"]))
     from common import prepare_destination
     from common.attempts import copy_solver_input
     from spider_agent.agent.agents import PromptAgent
@@ -313,8 +314,9 @@ def run_swe(spec: dict, root: Path):
         # SWE calls this submodule directly. LiteLLM 1.114 does not load it on import.
         import litellm.cost_calculator  # noqa: F401
 
-    sys.path.insert(0, str(root / "SWE-agent"))
-    upstream = load(root / "SWE-agent/run_elt.py")
+    swe_root = root / FOLDERS["swe"]
+    sys.path.insert(0, str(swe_root))
+    upstream = load(swe_root / "run_elt.py")
     from common import prepare_destination
     from sweagent.run.hooks.abstract import RunHook
     from sweagent.run.run_single import RunSingle, RunSingleConfig
@@ -367,7 +369,7 @@ then call edit with search, replace, and replace-all.
     empty_env = Path(spec["attempt_root"]) / "empty.env"
     empty_env.touch()
     config["env_var_path"] = str(empty_env)
-    os.chdir(root / "SWE-agent")
+    os.chdir(swe_root)
     run = RunSingle.from_config(RunSingleConfig.model_validate(config))
     runtime_failure = None
 
@@ -560,6 +562,9 @@ def run_shortlist(spec: dict) -> None:
     """Use the checkout's launcher with the image's pinned client binaries."""
     if spec["destination"] != "duckdb":
         raise ValueError("the shortlist workers require a DuckDB task")
+    root = Path(spec["agents_root"])
+    launcher = (root / FOLDERS[spec["agent"]] / "run.py").resolve(strict=True)
+    helper = (root / "common/duckdb_client.py").resolve(strict=True)
     network = subprocess.check_output(
         ["docker", "network", "inspect", "--format", "{{.Internal}}", spec["network"]],
         text=True, timeout=20,
@@ -571,7 +576,6 @@ def run_shortlist(spec: dict) -> None:
     shutil.copytree(source, workspace, ignore=shutil.ignore_patterns("*_credential.json"))
     start_duckdb_model_relay(spec)
     prompt = duckdb_task_prompt(agent_feedback=spec.get("agent_feedback", False))
-    launcher = (Path(spec["agents_root"]) / "harnesses/run.py").resolve(strict=True)
     command = [
         "docker", "run", "--rm", "-i", "--pull=never", "--name", spec["container_name"],
         "--network", spec["network"], "--network-alias", "elt-solver", *PRIVATE_SDK_DOCKER_FLAGS,
@@ -579,6 +583,7 @@ def run_shortlist(spec: dict) -> None:
         "--tmpfs", "/tmp:rw,exec,nosuid,size=768m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
         "-v", f"{workspace}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
         "-v", f"{launcher}:/opt/elt/run_harness.py:ro",
+        "-v", f"{helper}:/opt/elt/common/duckdb_client.py:ro",
         "-w", "/workspace", "-e", "ELT_BRIDGE_TOKEN",
         "--entrypoint", "/opt/elt/harness-python/bin/python", spec["image"], "/opt/elt/run_harness.py",
     ]

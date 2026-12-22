@@ -21,7 +21,7 @@ with patch.object(sys, "path", [str(AGENTS), *sys.path]):
 class CloudPromptTests(unittest.TestCase):
     def test_standalone_clients_share_one_task(self):
         for mode in ("fc", "ta"):
-            config = yaml.safe_load((AGENTS / f"SWE-agent/config/elt_{mode}.yaml").read_bytes())
+            config = yaml.safe_load((AGENTS / f"swe-agent/config/elt_{mode}.yaml").read_bytes())
             templates = config["agent"]["templates"]
             self.assertTrue(templates["instance_template"].startswith(warehouse.CLOUD_TASK))
         prompts = runpy.run_path(str(AGENTS / "spider-agent/spider_agent/agent/prompts.py"))

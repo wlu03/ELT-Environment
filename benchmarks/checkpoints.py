@@ -16,7 +16,7 @@ from pathlib import Path
 from pydantic_core import to_json
 
 ROOT = Path(__file__).resolve().parents[1]
-WRITER = ROOT / "agents/SWE-agent/sweagent/agent/checkpoint.py"
+WRITER = ROOT / "agents/swe-agent/sweagent/agent/checkpoint.py"
 
 
 def original(path, data):
