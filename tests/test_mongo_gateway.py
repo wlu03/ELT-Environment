@@ -9,12 +9,19 @@ import unittest
 from unittest.mock import patch
 
 runtime = Path(__file__).resolve().parents[1] / "runtime"
-with patch.dict(sys.modules), patch.object(sys, "path", [str(runtime), *sys.path]):
-    # The agent tests and taskgen each import a different module named common.
-    sys.modules.pop("common", None)
-    from duckdb_evaluation import (
-        BasicCredential, DuckDBGateway, ForwardResult, GatewayBridge, PREFIX, mongo_target,
-    )
+# Taskgen and the agent tests use different modules named common. Leave
+# other imports cached so native extensions are only initialized once.
+agent_common = sys.modules.pop("common", None)
+try:
+    with patch.object(sys, "path", [str(runtime), *sys.path]):
+        from duckdb_evaluation import (
+            BasicCredential, DuckDBGateway, ForwardResult, GatewayBridge, PREFIX, mongo_target,
+        )
+finally:
+    if agent_common is None:
+        sys.modules.pop("common", None)
+    else:
+        sys.modules["common"] = agent_common
 
 
 class MongoGatewayTest(unittest.TestCase):
