@@ -8,7 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "runtime"), *sys.path]):
+runtime = Path(__file__).resolve().parents[1] / "runtime"
+with patch.dict(sys.modules), patch.object(sys, "path", [str(runtime), *sys.path]):
+    # The agent tests and taskgen each import a different module named common.
+    sys.modules.pop("common", None)
     from duckdb_evaluation import (
         BasicCredential, DuckDBGateway, ForwardResult, GatewayBridge, PREFIX, mongo_target,
     )
