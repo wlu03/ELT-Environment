@@ -24,7 +24,8 @@ import yaml
 from duckdb_evaluation import (
     ENVIRONMENT, IMAGE, LOCAL_ROOT, MODELS, TASKGEN, DuckDBGateway, connect_egress,
     discard_gateway_failure, environment_variables, inkling_tokenizer_ready, priority_tasks, read, register_duckdb, run_probe,
-    runtime_smoke, safe_agent_network, save_gateway_requests, start_desktop_relay, verify_airbyte_gateway, write,
+    mongo_target, runtime_smoke, safe_agent_network, save_gateway_requests, start_desktop_relay,
+    verify_airbyte_gateway, write,
 )
 from elt_bench_imports import add_import_mounts, import_commands
 from elt_bench_sources import check_task, discard_imports, load_task, read_yaml, stage_sources
@@ -288,7 +289,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                 scoped, shared, workspace, {"sources": sources, "destinations": {definition}},
                 hosts, "main", local_root=bench_runtime.storage,
                 airbyte_directory=bench_runtime.airbyte_directory,
-                development_receipt=development_receipt,
+                development_receipt=development_receipt, mongo_target=mongo_target(config),
             )
             if WORKER:
                 # The pinned GatewayBridge defaults to port 8006. Route before serving any requests.
