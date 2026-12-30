@@ -1,7 +1,9 @@
 """Prepare the filesystem-backed development target for a DuckDB task."""
 
+import logging
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -13,6 +15,26 @@ from elt_environment.duckdb_guide import SOURCES, write_duckdb_guide
 
 
 DBT_PROFILE = "elt_environment"
+
+
+def cleanup_duckdb_storage(path: Path) -> None:
+    """Dispose of a stopped worker's warehouse or a retired replay directory."""
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        # Airbyte may create nested directories owned by a different UID.
+        # Only defer cleanup if the entire leftover tree can be isolated.
+        if path.is_symlink() or not path.is_dir():
+            raise
+        private = Path(tempfile.mkdtemp(dir=path.parent, prefix=".cleanup-pending-"))
+        try:
+            path.rename(private / "storage")
+        except OSError:
+            private.rmdir()
+            raise
+        logging.getLogger(__name__).warning(
+            "DuckDB cleanup pending at %s after permission denied removing %s", private, path
+        )
 
 
 def duckdb_config(document: dict) -> dict:

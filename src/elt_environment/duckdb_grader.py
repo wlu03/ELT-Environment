@@ -30,7 +30,9 @@ from elt_taskgen.verification.upstream_eval import compare_mart
 
 from elt_environment.airbyte_runtime import ReplayAirbyteClient, airbyte_lease
 from elt_environment.artifact import MAX_PROJECT_BYTES, MAX_PROJECT_FILES, PROJECT_SUFFIXES
-from elt_environment.duckdb_target import duckdb_config, duckdb_destination_path, duckdb_profile
+from elt_environment.duckdb_target import (
+    cleanup_duckdb_storage, duckdb_config, duckdb_destination_path, duckdb_profile,
+)
 from elt_environment.source_services import GeneratedSources, configure_generated
 from elt_environment.tasks import read_task
 from elt_environment.terraform_evidence import replayable_connections
@@ -482,11 +484,14 @@ def offline_warehouse(storage: Path):
 
 @contextmanager
 def fresh_storage(storage: Path):
-    with tempfile.TemporaryDirectory(dir=storage.parent, prefix="replay-") as scratch:
-        storage.rename(Path(scratch) / "previous")
+    scratch = Path(tempfile.mkdtemp(dir=storage.parent, prefix="replay-"))
+    try:
+        storage.rename(scratch / "previous")
         storage.mkdir(mode=0o733)
         storage.chmod(0o733)
         yield
+    finally:
+        cleanup_duckdb_storage(scratch)
 
 
 def replay(request: dict, runtime: dict, client: AirbyteClient, temp: Path) -> dict:
