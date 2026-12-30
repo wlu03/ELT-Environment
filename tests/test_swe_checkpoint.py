@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-SOURCE = Path(__file__).resolve().parents[1] / "agents/SWE-agent/sweagent/agent/checkpoint.py"
+SOURCE = Path(__file__).resolve().parents[1] / "agents/swe-agent/sweagent/agent/checkpoint.py"
 spec = importlib.util.spec_from_file_location("checkpoint", SOURCE)
 checkpoint = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checkpoint)

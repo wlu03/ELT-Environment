@@ -45,7 +45,7 @@ except ImportError as error:
 else:
     HAS_SDK = True
     spec = importlib.util.spec_from_file_location(
-        "codex_harness_under_test", ROOT / "agents/codex_agent/run.py"
+        "codex_harness_under_test", ROOT / "agents/codex-agent/run.py"
     )
     codex = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = codex

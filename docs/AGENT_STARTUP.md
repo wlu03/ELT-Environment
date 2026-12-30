@@ -30,8 +30,8 @@ require a separate compatible installation.
 | `openhands` | `elt-openhands-duckdb:1.66.0` | [OpenHands 1.66.0](../agents/openhands/README.md#setup) in `.state/openhands-1.66.0` |
 | `codex` | `elt-swe-duckdb` | Worker with the OpenAI Agents SDK |
 | `spider` | `elt-swe-duckdb` | Worker with Spider dependencies and the Snowflake connector |
-| `minimax-code` | [`elt-minimax-code-duckdb:0.8.5`](../agents/harnesses/README.md#build-and-verify) | Coordinator with the client installed in the image |
-| `pi`, `mini-swe`, `opencode`, `codex-cli`, `deep-agents` | [`elt-duckdb-shortlist:20261208`](../agents/harnesses/README.md#build-and-verify) | Coordinator and clients installed in the image |
+| `minimax-code` | [`elt-minimax-code-duckdb:0.8.5`](../agents/common/README.md#build-and-verify) | Coordinator with the client installed in the image |
+| `pi`, `mini-swe`, `opencode`, `codex-cli`, `deep-agents` | [`elt-duckdb-shortlist:20261208`](../agents/common/README.md#build-and-verify) | Coordinator and clients installed in the image |
 
 Select `codex-cli` for the CLI or `codex` for the Agents SDK. Use
 `--agent-python` to select the worker interpreter and `--model` for the model.

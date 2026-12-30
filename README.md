@@ -17,7 +17,7 @@ them in a fresh warehouse, and train on multi-turn trajectories.
 
 Both DuckDB launchers support 11 harnesses. The original five are `swe`
 (default), `openhands`, `claude`, `codex` and `spider`. The
-[additional six](agents/harnesses/README.md) are `pi`, `mini-swe`, `opencode`,
+[additional six](agents/common/README.md) are `pi`, `mini-swe`, `opencode`,
 `codex-cli`, `deep-agents` and `minimax-code`. Follow the
 [DuckDB evaluation guide](docs/DUCKDB_EVALUATION.md) for local Airbyte,
 solver images, generated bundles and replay.

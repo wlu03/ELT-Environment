@@ -7,6 +7,27 @@ The shared [workspace reference](../src/elt_environment/duckdb_start.md)
 is installed in `/workspace/documentation/`. Keep this operator README
 outside the solver mount.
 
+Each registered agent has its own directory. Pass the agent ID to the
+benchmark evaluator with `--agent`.
+
+| Agent ID | Entry point |
+| --- | --- |
+| `swe` | [swe-agent/run_elt.py](swe-agent/run_elt.py) |
+| `claude` | [claude-agent/run.py](claude-agent/run.py) |
+| `codex` | [codex-agent/run.py](codex-agent/run.py) |
+| `openhands` | [openhands/run.py](openhands/run.py) |
+| `spider` | [spider-agent/spider_agent/agent/agents.py](spider-agent/spider_agent/agent/agents.py) |
+| `pi` | [pi/run.py](pi/run.py) |
+| `mini-swe` | [mini-swe/run.py](mini-swe/run.py) |
+| `opencode` | [opencode/run.py](opencode/run.py) |
+| `codex-cli` | [codex-cli/run.py](codex-cli/run.py) |
+| `deep-agents` | [deep-agents/run.py](deep-agents/run.py) |
+| `minimax-code` | [minimax-code/run.py](minimax-code/run.py) |
+
+The benchmark worker loads Spider's `PromptAgent` directly. The standalone
+`spider-agent/run.py` requires the separate Snowflake setup.
+For the six DuckDB-only clients, see the [shared build and smoke test](common/README.md).
+
 ## Cloud runners
 
 The standalone `agents/run.py` dispatches `codex`, `claude`, `openhands`
@@ -57,8 +78,8 @@ needed. This checkout uses [OpenHands 1.66.0](openhands/README.md#setup)
 with a versioned tag and a separate worker environment.
 
 ```bash
-docker build -t elt-swe agents/SWE-agent/docker/elt-swe
-docker build -t elt-swe-claude agents/claude_agent/elt-swe-claude
+docker build -t elt-swe agents/swe-agent/docker/elt-swe
+docker build -t elt-swe-claude agents/claude-agent/elt-swe-claude
 docker build -t elt-swe-openhands:1.66.0 agents/openhands/elt-swe-openhands
 ```
 

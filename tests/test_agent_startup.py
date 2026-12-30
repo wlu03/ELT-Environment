@@ -392,7 +392,7 @@ class AgentStartupTests(unittest.TestCase):
                 "secret-fixture-value",
             ):
                 self.assertNotIn(value, common)
-            config = PROJECT_ROOT / "agents/SWE-agent/config/elt_fc.yaml"
+            config = PROJECT_ROOT / "agents/swe-agent/config/elt_fc.yaml"
             templates = yaml.safe_load(config.read_text())["agent"]["templates"]
             agent_worker.configure_swe_duckdb(templates, agent_feedback=feedback)
             self.assertTrue(templates["instance_template"].startswith(common))

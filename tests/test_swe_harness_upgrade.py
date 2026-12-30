@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import yaml
 
 
-SWE_ROOT = Path(__file__).resolve().parents[1] / "agents" / "SWE-agent"
+SWE_ROOT = Path(__file__).resolve().parents[1] / "agents" / "swe-agent"
 ELT_CONFIG = yaml.safe_load((SWE_ROOT / "config" / "elt_fc.yaml").read_text())["agent"]
 HAS_WORKER_DEPS = all(find_spec(name) is not None for name in ("swerex", "simple_parsing", "litellm"))
 

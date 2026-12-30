@@ -1,6 +1,6 @@
 FROM node:24.23.0-trixie-slim AS javascript
 WORKDIR /opt/elt/javascript
-COPY harnesses/package.json harnesses/package-lock.json ./
+COPY common/package.json common/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
 FROM elt-swe-duckdb:latest AS toolchain
@@ -23,12 +23,9 @@ RUN set -eux; \
     install -m 755 "$(find /tmp/opencode-release -type f -name opencode -print -quit)" /usr/local/bin/opencode; \
     rm -rf /tmp/opencode.tar.gz /tmp/opencode-release
 
-COPY harnesses/requirements.txt /opt/elt/harness-requirements.txt
+COPY common/requirements.txt /opt/elt/harness-requirements.txt
 RUN python -m venv /opt/elt/harness-python \
     && /opt/elt/harness-python/bin/pip install --no-cache-dir -r /opt/elt/harness-requirements.txt \
     && /opt/elt/harness-python/bin/pip check
 
 COPY openhands/elt-swe-openhands/model_relay.py /opt/elt/model_relay.py
-
-FROM toolchain
-COPY harnesses/run.py /opt/elt/run_harness.py

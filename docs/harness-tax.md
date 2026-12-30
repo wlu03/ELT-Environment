@@ -20,7 +20,7 @@ The original fixed-and-new run uses **10 harnesses**.
 - New DuckDB clients: `pi`, `mini-swe`, `opencode`, `codex-cli`, `deep-agents`.
 
 The DuckDB evaluator also supports `minimax-code` for a separate run using
-the same task inputs and verifier. See the [shortlist build instructions](../agents/harnesses/README.md).
+the same task inputs and verifier. See the [shortlist build instructions](../agents/common/README.md).
 
 The control retains the original bodies, configs, wrappers, and requirement
 files in the five runner directories. It does not include cached Python
@@ -40,8 +40,9 @@ cloud entrypoints for the paired evaluation.
 ## Submission and recovery
 
 The submission changes apply to new runs from this checkout. Keep their
-results separate from the original study. The launcher is mounted read-only
-from the checkout so a new run can reuse the pinned client images.
+results separate from the original study. The worker mounts the selected
+DuckDB client and its shared helper read-only from the checkout so a new run
+can reuse the pinned client images.
 
 | Harness | Required submission | How the harness continues after a progress update |
 | --- | --- | --- |
@@ -109,7 +110,7 @@ docker build -t elt-openhands-duckdb:1.19.1 \
 On the **fixed** checkout, follow the OpenHands 1.66.0 instructions in
 `agents/openhands/README.md`. The versioned images can coexist. The same
 checkout has the shortlist build and smoke instructions in
-`agents/harnesses/README.md`.
+`agents/common/README.md`.
 
 Use the fixed checkout's Claude SDK pin (0.2.160) on both arms without changing
 the original runner files. The tool menu, structured-output compaction, and

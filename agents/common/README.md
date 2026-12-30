@@ -1,5 +1,10 @@
 # DuckDB harness shortlist
 
+Each client lives in its own `agents/<agent-id>/run.py`. Launch through the
+evaluator so the worker mounts that script and [duckdb_client.py](duckdb_client.py)
+read-only inside the solver container. The images supply the client dependencies.
+Changing a runner or the shared helper does not require rebuilding the images.
+
 The shortlist solvers run in the same private DuckDB task environment as the
 existing SWE-agent, OpenHands, and Claude Agent SDK solvers. The task sources,
 Airbyte gateway, artifact collection, and benchmark graders stay the same.
@@ -21,8 +26,8 @@ for how each runner handles a reply with no tool call.
 From the `ELT-Environment` root, with the existing `elt-swe-duckdb` image built:
 
 ```bash
-docker build -t elt-duckdb-shortlist:20261208 -f agents/harnesses/Dockerfile agents
-docker build -t elt-minimax-code-duckdb:0.8.5 -f agents/harnesses/MiniMax.Dockerfile agents/harnesses
+docker build -t elt-duckdb-shortlist:20261208 -f agents/common/Dockerfile agents
+docker build -t elt-minimax-code-duckdb:0.8.5 agents/minimax-code
 .venv/bin/python runtime/shortlist_smoke.py
 ```
 
@@ -59,10 +64,10 @@ including summary requests, go through the same bridge. Worker traces are
 written to the attempt's private `worker.log`.
 
 Deep Agents keeps context files and full oversized command logs outside the
-submission tree, with a virtual `/elt-context/` path for retrieval. Its input
-profile is derived from the evaluator budget so it can summarize early.
+submission tree, with a virtual `/elt-context/` path for retrieval. Its
+harness profile excludes the summarization middleware.
 OpenCode uses only the direct shell and file tools, a fixed session title,
-and no background compaction. The Codex CLI uses a custom provider model alias
+and disables automatic and background compaction. The Codex CLI uses a custom provider model alias
 without provider-specific freeform patches or server-side compaction.
 
 MiniMax Code uses an attempt-local provider profile and the ELT relay token.

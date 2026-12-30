@@ -247,7 +247,7 @@ class DuckDBTargetTests(unittest.TestCase):
                 self.assertEqual(load.call_count, 1 if reload_rows is None else 2)
 
     def test_duckdb_replaces_the_swe_bulk_sync_steps(self):
-        path = PROJECT_ROOT / "agents/SWE-agent/config/elt_fc.yaml"
+        path = PROJECT_ROOT / "agents/swe-agent/config/elt_fc.yaml"
         templates = yaml.safe_load(path.read_text())["agent"]["templates"]
         original = templates["instance_template"]
         configure_swe_duckdb(templates)
@@ -674,7 +674,7 @@ class DuckDBTargetTests(unittest.TestCase):
             self.assertEqual(project, root / "elt")
 
     def test_real_swe_submit_does_not_invalidate_duckdb_pipeline(self):
-        submit = Path(__file__).resolve().parents[1] / "agents/SWE-agent/tools/submit/bin/submit"
+        submit = Path(__file__).resolve().parents[1] / "agents/swe-agent/tools/submit/bin/submit"
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             (root / "config.yaml").write_text("public: true\n")

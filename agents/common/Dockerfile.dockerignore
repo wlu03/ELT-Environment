@@ -1,0 +1,8 @@
+**
+!common/
+!common/package.json
+!common/package-lock.json
+!common/requirements.txt
+!openhands/
+!openhands/elt-swe-openhands/
+!openhands/elt-swe-openhands/model_relay.py
