@@ -75,13 +75,27 @@ class AttemptResult(Enum):
     STARTUP_FAILURE = auto()
 
 
+def mongo_target(config):
+    """Identify a benchmark MongoDB replica set that doesn't require a login."""
+    mongo = config.get("mongodb", {}).get("config", {})
+    definition = config.get("Airbyte", {}).get("config", {}).get("mongodb_definition_id")
+    uri, database = mongo.get("connection_string"), mongo.get("database")
+    if not all(isinstance(field, str) and field for field in (definition, uri, database)):
+        return None
+    if "username" in mongo or "password" in mongo or "@" in uri:
+        return None
+    return definition, uri, database
+
+
 class DuckDBGateway(GatewayBridge):
     """Limit DuckDB destinations to the storage opened by the current runner."""
 
     def __init__(self, scoped, shared, workspace, definitions, hosts, schema, *,
-                 local_root=LOCAL_ROOT, airbyte_directory="/local", development_receipt=None):
+                 local_root=LOCAL_ROOT, airbyte_directory="/local", development_receipt=None,
+                 mongo_target=None):
         super().__init__(scoped, shared, workspace, definitions, "", "", hosts)
         self.schema = schema
+        self.mongo_target = mongo_target
         self.local_root = local_root
         self.airbyte_directory = airbyte_directory
         self.previous_paths = set(local_root.iterdir())
@@ -93,7 +107,38 @@ class DuckDBGateway(GatewayBridge):
         if development_receipt is not None:
             write(development_receipt, {})
 
+    def _mongo_body(self, method, path, body):
+        # GatewayBridge has already checked the workspace, ownership and endpoints.
+        # Airbyte may store an empty optional password as an unresolvable secret.
+        if self.mongo_target is None:
+            return body
+        definition, uri, database = self.mongo_target
+        if method == "POST" and path == PREFIX + "sources":
+            payload = json.loads(body)
+            if payload.get("definitionId") != definition:
+                return body
+        elif method == "PUT" and path.startswith(PREFIX + "sources/"):
+            source_id = path.removeprefix(PREFIX + "sources/")
+            if self.source_definitions.get(source_id) != definition:
+                return body
+            payload = json.loads(body)
+        else:
+            return body
+        config = payload.get("configuration")
+        if not isinstance(config, dict):
+            return body
+        replica = config.get("database_config")
+        if (not isinstance(replica, dict) or replica.get("connection_string") != uri
+                or replica.get("database") != database or replica.get("username") != ""
+                or replica.get("password") != ""):
+            return body
+        del replica["username"], replica["password"]
+        with self.lock:
+            self.diagnostics["mongodb_empty_login_omitted"] += 1
+        return json.dumps(payload).encode()
+
     def _send(self, method, path, headers, body, token):
+        body = self._mongo_body(method, path, body)
         try:
             result = super()._send(method, path, headers, body, token)
         except (OSError, HTTPException):
