@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import signal
 import socket
 import stat
@@ -37,7 +36,9 @@ from elt_environment.agent_worker import (
 )
 from elt_environment import explicit_finish, pilot_trace as trace
 from elt_environment.artifact import DBT_SUFFIXES, MAX_PROJECT_BYTES, MAX_PROJECT_FILES, PROJECT_SUFFIXES
-from elt_environment.duckdb_target import stage_duckdb_input, task_settings, validate_duckdb_workspace
+from elt_environment.duckdb_target import (
+    cleanup_duckdb_storage, stage_duckdb_input, task_settings, validate_duckdb_workspace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -715,7 +716,7 @@ class AgentSession:
                 if self.root:
                     (self.root / "worker.json").unlink(missing_ok=True)
                 if self.duckdb_storage and self.stopped:
-                    shutil.rmtree(self.duckdb_storage)
+                    cleanup_duckdb_storage(self.duckdb_storage)
                     self.duckdb_storage = None
             finally:
                 if self.lock:
