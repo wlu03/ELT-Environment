@@ -123,6 +123,9 @@ class EltEnv(Env):
         session_factory=AgentSession,
     ) -> None:
         self.task = task
+        if agent.agent == "codex-cli" and os.getenv("ELT_PILOT_MODEL") == "moonshotai/Kimi-K2.6:peft:131072":
+            from kimi_codex import KimiCodex
+            renderer = KimiCodex(renderer)
         self.renderer = renderer
         self.grader = grader
         self.grader_concurrency = grader_concurrency

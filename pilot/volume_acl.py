@@ -14,9 +14,10 @@ from elt_environment.grader_worker import GraderWorker
 
 host = Path.home() / ".airbyte/abctl/data/elt-environment-duckdb"
 out = Path(os.getenv("ELT_PILOT_RESULTS", "results/harness-tax-wosum/pilot/after"))
+single = os.getenv("ELT_COMPARISON_META")
 seen = set()
 while True:
-    for meta in (out / "trajectories").glob("*/*/repeat-01/metadata.json"):
+    for meta in ([Path(single)] if single else (out / "trajectories").glob("*/*/repeat-01/metadata.json")):
         if (meta.parent / "result.json").exists():
             continue
 
@@ -69,6 +70,9 @@ while True:
                         print(time.time(), ns, d.name, "writer ACL", flush=True)
             except (OSError, subprocess.CalledProcessError) as exc:
                 print(type(exc).__name__, flush=True)
-    if json.loads((out / "experiment_status.json").read_text())["state"] == "complete":
+    if single:
+        if os.getppid() == 1 or (Path(single).parent / "result.json").exists():
+            break
+    elif json.loads((out / "experiment_status.json").read_text())["state"] == "complete":
         break
     time.sleep(1)

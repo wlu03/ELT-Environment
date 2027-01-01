@@ -34,3 +34,5 @@ terraform.tfstate*
 .terraform/
 target/
 
+
+/.venv

@@ -167,7 +167,7 @@ def start_duckdb_host_solver(spec: dict, name: str, workspace: Path) -> None:
         "--tmpfs", "/tmp:rw,exec,nosuid,size=512m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
         "-v", f"{workspace.resolve()}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
         "-w", "/workspace", "--entrypoint", "sleep", spec["image"], "infinity",
-    ], capture_output=True, check=True, timeout=45)
+    ], capture_output=True, check=True, timeout=180)
 
 
 def spider_duckdb_environment(base, spec: dict):
@@ -433,7 +433,7 @@ def start_private_swe(spec: dict, docker_args: list[str]) -> dict:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(2):
         try:
-            result = subprocess.run(command, capture_output=True, timeout=45)
+            result = subprocess.run(command, capture_output=True, timeout=180)
         except (OSError, subprocess.TimeoutExpired):
             raise SWEStartupError("swe_rex_docker_start_failed") from None
         if result.returncode:
@@ -552,10 +552,10 @@ def start_duckdb_model_relay(spec: dict) -> None:
         "docker", "run", "--rm", "--detach", "--pull=never", "--name", relay,
         "--network", "bridge", *PRIVATE_SDK_DOCKER_FLAGS, "--pids-limit=64", "--memory=128m",
         "--entrypoint", "python", spec["image"], "/opt/elt/model_relay.py", str(spec["model_bridge_port"]),
-    ], capture_output=True, check=True, timeout=45)
+    ], capture_output=True, check=True, timeout=180)
     subprocess.run([
         "docker", "network", "connect", "--alias", "elt-model", spec["network"], relay,
-    ], capture_output=True, check=True, timeout=30)
+    ], capture_output=True, check=True, timeout=120)
 
 
 def run_shortlist(spec: dict) -> None:
@@ -590,7 +590,7 @@ def run_shortlist(spec: dict) -> None:
     settings = {key: spec[key] for key in ("agent", "max_turns", "context_length", "max_tokens")}
     receipt = None
     with TemporaryFile(mode="w+t", encoding="utf-8") as request:
-        json.dump({**settings, "prompt": prompt}, request)
+        json.dump({**settings, "prompt": prompt, "native_summary": os.getenv("ELT_PILOT_ARM") == "original"}, request)
         request.seek(0)
         with subprocess.Popen(
             command, env={**os.environ, "ELT_BRIDGE_TOKEN": spec["token"]}, stdin=request,
@@ -640,10 +640,12 @@ def configure_claude_duckdb(upstream, spec: dict) -> None:
             "--tmpfs", "/tmp:rw,exec,nosuid,size=512m", "--tmpfs", "/root:rw,exec,nosuid,size=128m",
             "-v", f"{workspace.resolve()}:/workspace", "-v", f"{spec['duckdb_storage']}:/duckdb",
             "-w", "/workspace", "-e", "ANTHROPIC_API_KEY", "-e", "ANTHROPIC_BASE_URL",
-            "-e", "CLAUDE_CONFIG_DIR", "-e", "DISABLE_AUTO_COMPACT=1", "-e", "DISABLE_COMPACT=1",
+            "-e", "CLAUDE_CONFIG_DIR",
+            *([] if os.getenv("ELT_PILOT_ARM") == "original" else
+              ["-e", "DISABLE_AUTO_COMPACT=1", "-e", "DISABLE_COMPACT=1"]),
             *(arg for key, value in upstream.CONTAINER_ENV_FIXED.items() for arg in ("-e", f"{key}={value}")),
             "--entrypoint", "sleep", spec["image"], "infinity",
-        ], env=env, capture_output=True, check=True, timeout=45)
+        ], env=env, capture_output=True, check=True, timeout=180)
 
     upstream.ensure_container = start_container
 
@@ -673,8 +675,8 @@ def configure_openhands_duckdb(upstream, spec: dict) -> None:
             "-e", "OH_BASH_EVENTS_DIR=/tmp/openhands/bash_events",
             "--entrypoint", "python", image,
             "-m", "openhands.agent_server", "--host", "0.0.0.0", "--port", "8000",
-        ], env=ephemeral_env, capture_output=True, check=True, timeout=45)
-        upstream._wait_for_agent_server(f"http://127.0.0.1:{port}/", upstream.AGENT_SERVER_READY_TIMEOUT_SEC)
+        ], env=ephemeral_env, capture_output=True, check=True, timeout=180)
+        upstream._wait_for_agent_server(f"http://127.0.0.1:{port}/", max(300, upstream.AGENT_SERVER_READY_TIMEOUT_SEC))
 
     upstream.ensure_container = start_container
 

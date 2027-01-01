@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
 from dataclasses import dataclass
 
-from elt_environment import explicit_finish, pilot_trace as trace
 from aiohttp import web
 
+from elt_environment import explicit_finish, pilot_trace as trace
 from elt_environment.prompt_cache import release_renderer, session_renderer
 from elt_environment.protocol import Request, parse_request, stream_events
 
@@ -90,7 +91,7 @@ class Bridge:
             )
         if count_only:
             return web.json_response({"input_tokens": observation.length})
-        if trace.enabled() and trace.summary_marker(request.messages):
+        if trace.enabled() and os.getenv("ELT_PILOT_ARM") != "original" and trace.summary_marker(request.messages):
             # No model policy call, compacted history or second chance with fewer messages.
             trace.emit("trajectory", stage="blocked_compaction", status="unexpected_summarization")
             self.fail("unexpected_summarization")

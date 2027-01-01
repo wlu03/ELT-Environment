@@ -108,6 +108,7 @@ def worker_environment() -> dict[str, str]:
         "DOCKER_CONTEXT",
         "DOCKER_CONFIG",
         "ELT_PILOT_TRACE",
+        "ELT_PILOT_ARM",
         "ELT_PILOT_EXPLICIT_FINISH",
     )
     return {name: os.environ[name] for name in names if name in os.environ}
@@ -661,7 +662,8 @@ class AgentSession:
                 await self.done
             except ProcessLookupError:
                 pass
-        for container_name in filter(None, (self.container_name, self.model_relay_name)):
+        # A slow solver removal must not strand the paired model relay.
+        async def remove_container(container_name):
             process = await asyncio.create_subprocess_exec(
                 "docker",
                 "rm",
@@ -671,29 +673,33 @@ class AgentSession:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             try:
-                await asyncio.wait_for(process.wait(), timeout=15)
+                await asyncio.wait_for(process.wait(), timeout=180)
             except TimeoutError:
-                process.kill()
+                if process.returncode is None:
+                    process.kill()
                 await process.wait()
-                raise AgentFault("container_cleanup_failed")
             if process.returncode != 0:
                 check = await asyncio.create_subprocess_exec(
                     "docker",
                     "ps",
-                    "-q",
+                    "-aq",
                     "--filter",
                     f"name=^{container_name}$",
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 try:
-                    output, _ = await asyncio.wait_for(check.communicate(), timeout=15)
+                    output, _ = await asyncio.wait_for(check.communicate(), timeout=60)
                 except TimeoutError:
                     check.kill()
                     await check.wait()
                     raise AgentFault("container_cleanup_failed") from None
                 if check.returncode or output.strip():
                     raise AgentFault("container_cleanup_failed")
+        names = filter(None, (self.container_name, self.model_relay_name))
+        outcomes = await asyncio.gather(*(remove_container(n) for n in names), return_exceptions=True)
+        if any(isinstance(outcome, BaseException) for outcome in outcomes):
+            raise AgentFault("container_cleanup_failed")
         self.stopped = True
 
     async def close(self):

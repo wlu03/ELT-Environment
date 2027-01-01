@@ -93,13 +93,14 @@ def run(config: dict) -> dict:
     # Codex 0.175.0 clamps a total-scope threshold to 90% of the window.
     # Body scope honors the configured limit. The independent hard window can
     # still trigger a summary request. The bridge rejects it before sampling.
+    compact = "model_auto_compact_token_limit = 47001\n" if config.get("native_summary") else """model_auto_compact_token_limit = 9223372036854775807
+model_auto_compact_token_limit_scope = "body_after_prefix"
+model_post_turn_compact_threshold_percent = 0
+"""
     cfg.write_text(f"""model = {json.dumps(MODEL)}
 model_provider = "elt"
 model_context_window = {config['context_length']}
-model_auto_compact_token_limit = 9223372036854775807
-model_auto_compact_token_limit_scope = "body_after_prefix"
-model_post_turn_compact_threshold_percent = 0
-approval_policy = "never"
+{compact}approval_policy = "never"
 web_search = "disabled"
 
 [features]

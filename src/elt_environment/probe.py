@@ -17,6 +17,7 @@ import logging
 import os
 import shlex
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -49,6 +50,22 @@ from elt_environment.train import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProbeGroupBuilder(EltGroupBuilder):
+    """Cookbook 0.9 reads the rollout strategy from the builder."""
+
+    strategy: RetryWholeGroup
+
+    def rollout_strategy(self) -> RetryWholeGroup:
+        return self.strategy
+
+    async def sample_group(self, policy):
+        if hasattr(EltGroupBuilder, "rollout_strategy"):
+            return await do_group_rollout(self, policy)
+        # The base environment pins Cookbook 0.7.1.
+        return await do_group_rollout(self, policy, strategy=self.strategy)
 
 
 @chz.chz
@@ -124,6 +141,23 @@ async def probe(config: ProbeConfig) -> dict:
         raise ValueError("samples and max_group_attempts must be at least 1")
     # Admission rechecks each input against the roster we actually preflighted.
     tasks = check_run(config)
+    arm = os.getenv("ELT_PILOT_ARM")
+    if arm:
+        from elt_environment import explicit_finish
+        if arm not in ("original", "pilot1", "pilot2") or explicit_finish.enabled() != (arm == "pilot2"):
+            raise ValueError("Inconsistent comparison arm")
+        settings = dict(comparison_arm=arm, harness=config.agent, model=config.model_name,
+                        renderer=config.renderer_name, summarization="native" if arm == "original" else "off",
+                        explicit_finish=explicit_finish.enabled(), max_turns=config.max_turns,
+                        max_tokens=config.max_tokens, input_budget=config.context_length - config.max_tokens,
+                        temperature=config.temperature, timeout_s=config.agent_timeout_s)
+        if config.agent == "codex-cli" and config.model_name == "moonshotai/Kimi-K2.6:peft:131072":
+            from kimi_codex import VERSION
+            if os.environ.get("ELT_PILOT_MODEL") != config.model_name:
+                raise ValueError("Kimi adapter and checkpoint disagree")
+            settings["tool_id_adapter"] = VERSION
+        with (Path(os.environ["ELT_PILOT_TRACE"]) / "sampler_settings.json").open("x") as stream:
+            json.dump(settings, stream, indent=2)
     admitted, _ = admit_tasks(tasks, agent=agent_config(config))
     train, _ = split_by_family([a.task for a in admitted], config.eval_families, config.seed)
     chosen = choose_tasks(train, config.tasks, config.task_ids)
@@ -171,7 +205,8 @@ async def probe(config: ProbeConfig) -> dict:
             }
 
     async def one(task) -> dict:
-        builder = EltGroupBuilder(
+        builder = ProbeGroupBuilder(
+            strategy=strategy,
             task=task,
             group_size=config.samples,
             model_name=config.model_name,
@@ -181,7 +216,7 @@ async def probe(config: ProbeConfig) -> dict:
             agent=agent_config(config),
         )
         try:
-            group = await do_group_rollout(builder, policy, strategy=strategy)
+            group = await builder.sample_group(policy)
         except GroupRetryExhausted as error:
             return {"task_id": task.task_id, "discarded": str(error),
                     "discard_reasons": list(error.reason_codes)}
