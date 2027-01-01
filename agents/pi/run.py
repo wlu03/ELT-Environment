@@ -40,7 +40,7 @@ def run(config: dict) -> dict:
                         "contextWindow": config["context_length"], "maxTokens": config["max_tokens"]}],
         }}})
         write_json(root / "settings.json", {"compaction": {
-            "enabled": False,
+            "enabled": config.get("native_summary", False),
             "reserveTokens": min(config["max_tokens"] + 6144, config["context_length"] // 2),
         }})
         status = pi_exit_status([

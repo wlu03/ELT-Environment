@@ -363,7 +363,7 @@ def main() -> None:
         url = runtime["airbyte_url"]
         creds = json.loads(Path(runtime["airbyte_credentials_file"]).read_text())
         client = ReplayAirbyteClient(url, token_provider=access_token_provider(
-            url, creds["client_id"], creds["client_secret"],
+            url, creds["client_id"], creds["client_secret"], timeout=120,
         ), timeout=45)
         with tempfile.TemporaryDirectory(prefix="elt-bench-replay-", dir=args.request.parent) as temp:
             result = replay(request, runtime, client, Path(temp))

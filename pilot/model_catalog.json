@@ -1,0 +1,8 @@
+{
+  "inkling-2-mini": ["thinkingmachines/Inkling-2-Mini:peft:65536:free", "tml_v0"],
+  "inkling-2-small": ["thinkingmachines/Inkling-2-Small", "tml_v0"],
+  "qwen4-35b-a3b": ["Qwen/Qwen4-35B-A3B", "qwen4_high_reasoning"],
+  "nemotron-3.5-lightning": ["nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "nemotron3_ultra"],
+  "deepseek-v4.1-flash": ["deepseek-ai/DeepSeek-V4.1-Flash:peft:262144", "deepseekv4_1"],
+  "kimi-k2.6": ["moonshotai/Kimi-K2.6:peft:131072", "kimi_k26"]
+}

@@ -88,7 +88,7 @@ class BenchmarkSources(SourceEnvironment):
         return super()._compose(*(self.hosts.get(arg, arg) for arg in args))
 
     def start(self, runner=None, *, airbyte_container=AIRBYTE):
-        runner = runner or SubprocessRunner(timeout=180)
+        runner = runner or SubprocessRunner(timeout=600)
         networks = json.loads(runner.run((
             "docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", airbyte_container,
         )).stdout)
@@ -171,6 +171,11 @@ def prepare_sources(root: Path, release: Path, config: dict, manifest: dict, tas
     else:
         services.pop("elt-files")
     add_import_mounts(services, rendered)
+    # Cold storage can delay both container startup and Docker health probes.
+    # Keep the native readiness checks and run them less frequently.
+    for service in services.values():
+        if health := service.get("healthcheck"):
+            health.update(start_period="90s", interval="5s", timeout="15s", retries=60)
     compose["services"] = {hosts[name]: value for name, value in services.items()}
     compose_path.write_text(yaml.safe_dump(compose, sort_keys=False))
     return BenchmarkSources(release, task, "benchmark", root, rendered, manifest_path,
@@ -251,7 +256,7 @@ def stage_task(task, release, inputs, config):
 
 
 def run_task(task, database, database_names, api_archive, client, credentials, url, output, smoke,
-             bench_runtime, row_count, label, agent="swe", agent_python=None, *, rest_cache=None,
+             bench_runtime, row_count, label, agent="swe", agent_python=None, *, max_turns=100, rest_cache=None,
              binary_mongo=True, mongo_cache=None, bulk_postgres=True,
              duckdb_image_tag=DUCKDB_IMAGE_TAG):
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -273,8 +278,17 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
         server = gateway = None
         workspace = client.create_workspace(f"ELT-Bench {label} {task.name}")
         try:
-            sources = register_sources(client, workspace, config, task.rest, large_load=row_count > 6_000_000)
-            definition = register_duckdb(client, workspace, image_tag=duckdb_image_tag)
+            # Cold Airbyte connector spec pods can take several minutes to start.
+            # Only extend registration before the agent and grading clocks start.
+            original_timeout = client.timeout
+            try:
+                client.timeout = max(
+                    original_timeout, int(os.getenv("ELT_AIRBYTE_REGISTRATION_TIMEOUT_S", "0"))
+                )
+                sources = register_sources(client, workspace, config, task.rest, large_load=row_count > 6_000_000)
+                definition = register_duckdb(client, workspace, image_tag=duckdb_image_tag)
+            finally:
+                client.timeout = original_timeout
             config["duckdb"] = {"config": {"definition_id": definition, "schema": "main",
                                            "airbyte_directory": bench_runtime.airbyte_directory}}
             config["Airbyte"]["config"].update(
@@ -297,9 +311,14 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             server = ThreadingHTTPServer((os.getenv("ELT_PILOT_BRIDGE","127.0.0.1"), 0), make_handler(gateway))
             Thread(target=server.serve_forever, daemon=True).start()
             verify_airbyte_gateway(server, scoped, workspace)
-            source.start()
+            # Serialize only the burst of Docker starts. Other solvers can keep working.
+            with airbyte_lease("experiment-1-source-start.lock"):
+                print("Starting isolated Docker sources", flush=True)
+                source.start()
+            print("Seeding isolated Docker sources", flush=True)
             source.seed(SubprocessRunner(timeout=max(900, 300 + row_count // 100_000)))
             discard_imports(seed)
+            print("Connecting the task relay", flush=True)
             port = start_desktop_relay(relay, "elt-solver", server.server_port, "disabled.invalid",
                                        {"ELT_EVAL_SWE_IMAGE": IMAGE})
             connect_egress(relay, network)
@@ -324,7 +343,7 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
             result = run_probe(release=release, inputs=inputs, output=output, network=network,
                                port=port, runtime=runtime, label=label, local_root=bench_runtime.storage,
                                grader="elt_environment.elt_bench_grader", agent=agent,
-                               agent_python=agent_python,
+                               agent_python=agent_python, max_turns=max_turns,
                                agent_timeout_s=7200 if os.getenv("ELT_PILOT_TRACE") else max(7200, sync_timeout + 900),
                                grader_deadline_s=max(7200, 2 * sync_timeout + 1800))
             result = discard_gateway_failure(output, task.name, result, gateway)
@@ -344,8 +363,10 @@ def run_task(task, database, database_names, api_archive, client, credentials, u
                 print(f"{task.name}: stopping workspace jobs during teardown: {error}", flush=True)
             finally:
                 try:
-                    subprocess.run(["docker", "rm", "-f", relay], capture_output=True, timeout=25)
-                    source.stop(airbyte_container=AIRBYTE)
+                    try:
+                        subprocess.run(["docker", "rm", "-f", relay], capture_output=True, timeout=180)
+                    finally:
+                        source.stop(airbyte_container=AIRBYTE)
                 finally:
                     client.delete_workspace(workspace)
 
@@ -388,6 +409,8 @@ def write_report(output, roster, failures, status, label, agent="swe"):
 
 
 def main():
+    models = json.loads((ENVIRONMENT / "pilot/model_catalog.json").read_text())
+    MODELS.update(models)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", type=Path, default=BENCH)
     parser.add_argument("--assets", type=Path, default=STATE / "assets")
@@ -403,8 +426,9 @@ def main():
     parser.add_argument("--fast-destination", action="store_true",
                         help="Use the v5 DuckDB image after building and loading it into Airbyte.")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--model", choices=("inkling", "inkling-mini"), default="inkling")
+    parser.add_argument("--model", choices=("inkling", "inkling-mini", *models), default="inkling")
     parser.add_argument("--agent", choices=DUCKDB_AGENTS, default="swe")
+    parser.add_argument("--max-turns", type=int, default=100)
     parser.add_argument("--agent-python", type=Path, help="Python interpreter for the selected agent worker.")
     parser.add_argument("--runtime-namespace", help="Use a separate Docker and DuckDB namespace.")
     parser.add_argument("--parallel-with-generated", action="store_true",
@@ -416,6 +440,8 @@ def main():
     action.add_argument("--check", action="store_true", help="Validate assets without Docker or inference.")
     action.add_argument("--smoke", action="store_true", help="Start the selected task runtime without inference.")
     args = parser.parse_args()
+    if args.max_turns < 1:
+        parser.error("Expected a positive turn budget")
     if (args.lane is not None or args.parallel_with_generated) and not args.runtime_namespace:
         parser.error("--lane and --parallel-with-generated require --runtime-namespace")
     label = args.model
@@ -466,13 +492,13 @@ def main():
             if (saved.get("elt_bench_grader_version") != ELT_BENCH_GRADER_VERSION
                     or saved.get("agent") != args.agent or saved.get("model") != model):
                 parser.error("The saved suite uses another grader, agent or model. Use a fresh --output.")
-        if not args.smoke and not inkling_tokenizer_ready(model):
+        if not args.smoke and label in ("inkling", "inkling-mini") and not inkling_tokenizer_ready(model):
             parser.error(f"{model} requires Cookbook support for the H200k tokenizer.")
         url = WORKER.api if WORKER else environment_variables()["AIRBYTE_HARNESS_URL"]
         credentials = WORKER.credentials if WORKER else TASKGEN / "secrets/airbyte-base.json"
         creds = read(credentials)
         client = ReplayAirbyteClient(url, token_provider=access_token_provider(
-            url, creds["client_id"], creds["client_secret"],
+            url, creds["client_id"], creds["client_secret"], timeout=120,
         ), timeout=100)
         bench_runtime.storage.mkdir(mode=0o711, exist_ok=True)
         output.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -509,7 +535,8 @@ def main():
                             result = run_task(task, database, database_names, api_archive, client,
                                               credentials, url, dest, args.smoke, bench_runtime,
                                               sum(counts[task.name].values()), label, args.agent,
-                                              agent_python=args.agent_python, rest_cache=args.rest_cache,
+                                              agent_python=args.agent_python, max_turns=args.max_turns,
+                                              rest_cache=args.rest_cache,
                                               binary_mongo=not args.mongo_json,
                                               mongo_cache=args.mongo_cache,
                                               bulk_postgres=not args.postgres_original,

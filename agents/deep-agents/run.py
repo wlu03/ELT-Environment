@@ -27,7 +27,7 @@ def run(config: dict) -> None:
     )
     register_harness_profile(f"openai:{MODEL}", HarnessProfile(
         general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
-        excluded_middleware=frozenset({"SummarizationMiddleware"}),
+        excluded_middleware=frozenset() if config.get("native_summary") else frozenset({"SummarizationMiddleware"}),
     ))
     shell_env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "TF_CLI_CONFIG_FILE",
                                                  "CHECKPOINT_DISABLE") if key in os.environ}

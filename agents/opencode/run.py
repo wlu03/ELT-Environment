@@ -25,7 +25,7 @@ def run(config: dict) -> None:
                                          "output": config["max_tokens"]}}},
         }},
         "agents": {"build": {"steps": config["max_turns"] + 1}},
-        "compaction": {"background": False, "auto": False},
+        "compaction": {"background": False, "auto": config.get("native_summary", False)},
         "permissions": [{"action": "*", "resource": "*", "effect": "deny"}] + [
             {"action": name, "resource": "*", "effect": "allow"} for name in OPENCODE_TOOLS
         ],

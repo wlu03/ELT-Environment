@@ -309,14 +309,18 @@ class TrajectoryRecorder:
 def build_agent(model: str, api_key: str, system_prompt: str) -> Agent:
     agent_llm = LLM(model=model, api_key=api_key, usage_id="agent")
     condenser = None
-    if not os.environ.get("ELT_PILOT_TRACE"):
+    original = os.getenv("ELT_PILOT_ARM") == "original"
+    if not os.environ.get("ELT_PILOT_TRACE") or original:
         from openhands.sdk.context.condenser import LLMSummarizingCondenser
 
+        limits = (
+            {"max_size": 240, "keep_first": 4}
+            if original
+            else {"max_size": HISTORY_EVENT_LIMIT, "max_tokens": HISTORY_TOKEN_TARGET, "keep_first": 2}
+        )
         condenser = LLMSummarizingCondenser(
             llm=LLM(model=model, api_key=api_key, usage_id="condenser"),
-            max_size=HISTORY_EVENT_LIMIT,
-            max_tokens=HISTORY_TOKEN_TARGET,
-            keep_first=2,
+            **limits,
         )
     return Agent(
         llm=agent_llm,

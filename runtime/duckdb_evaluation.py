@@ -344,7 +344,7 @@ def verify_airbyte_gateway(server, scoped, workspace):
         headers={"Authorization": f"Basic {credentials}"},
     )
     try:
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=120) as response:
             if response.status != 200:
                 raise AirbyteError(f"Scoped Airbyte gateway returned HTTP {response.status}")
     except OSError as error:
@@ -353,7 +353,7 @@ def verify_airbyte_gateway(server, scoped, workspace):
 
 def run_probe(*, release, inputs, output, network, port, runtime, label="inkling",
               local_root=LOCAL_ROOT, grader="elt_environment.duckdb_grader", agent_feedback=False,
-              agent_timeout_s=None, grader_deadline_s=None, agent="swe", agent_python=None):
+              agent_timeout_s=None, grader_deadline_s=None, agent="swe", agent_python=None, max_turns=100):
     model, renderer = MODELS[label]
     startup = startup_identity(agent, agent_feedback)
     if agent_python is not None:
@@ -369,7 +369,7 @@ def run_probe(*, release, inputs, output, network, port, runtime, label="inkling
         f"agent_python={worker}", f"agent_network={network}",
         f"duckdb_local_root={local_root}", f"duckdb_control_port={port}",
         f"grader_command={grader_command}", f"model_name={model}", f"renderer_name={renderer}",
-        "eval_families=0", "samples=1", "max_group_attempts=1", "context_length=65536",
+        "eval_families=0", "samples=1", "max_group_attempts=1", "context_length=65536", f"max_turns={max_turns}",
         f"out_dir={output}",
     ]
     if agent == "openhands":
@@ -521,8 +521,8 @@ directory = workspace / 'elt'
     'data': {'airbyte_workspace': {'scoped': {'workspace_id': c['workspace_id']}}},
     'output': {'residency': {'value': '${data.airbyte_workspace.scoped.data_residency}'}},
 }))
-subprocess.run(['terraform', 'init', '-input=false'], cwd=directory, check=True, timeout=35)
-subprocess.run(['terraform', 'plan', '-input=false'], cwd=directory, check=True, timeout=25)
+subprocess.run(['terraform', 'init', '-input=false'], cwd=directory, check=True, timeout=180)
+subprocess.run(['terraform', 'plan', '-input=false'], cwd=directory, check=True, timeout=120)
 project = directory / 'smoke'
 (project / 'models').mkdir(parents=True)
 (project / 'dbt_project.yml').write_text(yaml.safe_dump({
@@ -535,9 +535,9 @@ with duckdb.connect(target['path'], read_only=True) as db:
     assert db.execute('select answer from elt_models.ready').fetchall() == [(42,)]
 """
         subprocess.run(["docker", "exec", "-i", container, "python", "-"],
-                       input=script, text=True, check=True, timeout=125, stdout=subprocess.DEVNULL)
+                       input=script, text=True, check=True, timeout=390, stdout=subprocess.DEVNULL)
     finally:
-        subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=20)
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=120)
 
 
 def run_attempt(args, record, label, api, credentials_file, airbyte_url, *, execute=None):
