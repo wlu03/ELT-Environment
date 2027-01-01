@@ -304,7 +304,40 @@ def public_snapshot(root: Path, *, protect_provider=False) -> dict[str, str]:
     return snapshot
 
 
-def collect_artifact(workspace: Path, dbt_project: Path | None = None) -> dict[str, str]:
+def _read_project_file(path: Path, info: os.stat_result, image: str | None) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except PermissionError:
+        # An in-place editor can replace a host-owned file with a root-owned
+        # inode and preserve only root's ACL. The solver has already stopped.
+        if (not image or info.st_uid != 0 or info.st_nlink != 1
+                or not stat.S_ISREG(info.st_mode) or not info.st_mode & stat.S_IRUSR
+                or info.st_size > MAX_PROJECT_BYTES or path.resolve(strict=True) != path.absolute()
+                or any(c in os.fspath(path) for c in ',"\n\r')):
+            raise
+    # Bind only the validated file. Never change its owner, mode or content,
+    # expose the parent directory, or execute anything from the submission.
+    command = [
+        "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+        "--user=0:0", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--pids-limit=8", "--memory=64m",
+        "--mount", f"type=bind,src={path.absolute()},dst=/artifact,readonly",
+        "--entrypoint", "/bin/cat", image, "/artifact",
+    ]
+    try:
+        result = subprocess.run(command, check=True, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AgentFault("artifact_read_failed") from exc
+    current = path.lstat()
+    if (len(result.stdout) != info.st_size or not os.path.samestat(info, current)
+            or current.st_ctime_ns != info.st_ctime_ns):
+        raise AgentFault("artifact_changed_during_read")
+    return result.stdout.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def collect_artifact(
+    workspace: Path, dbt_project: Path | None = None, *, reader_image: str | None = None,
+) -> dict[str, str]:
     """Collect declarative source, excluding runtime caches and warehouse profiles.
 
     The existing private taskgen grader owns the allowed artifact surface and
@@ -330,18 +363,19 @@ def collect_artifact(workspace: Path, dbt_project: Path | None = None) -> dict[s
                     directories.remove(name)
             for name in names:
                 path = base / name
-                if not stat.S_ISREG(path.lstat().st_mode):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
                     raise SubmissionViolation("artifact must contain regular files")
                 if name == "profiles.yml" or path.suffix not in suffixes:
                     continue
                 relative = str(destination / path.relative_to(root))
                 if relative in files:
                     raise SubmissionViolation("artifact path collision")
-                total += path.stat().st_size
+                total += info.st_size
                 if total > MAX_PROJECT_BYTES or len(files) >= MAX_PROJECT_FILES:
                     raise SubmissionViolation("artifact size limit")
                 try:
-                    files[relative] = path.read_text(encoding="utf-8")
+                    files[relative] = _read_project_file(path, info, reader_image)
                 except UnicodeError as error:
                     raise SubmissionViolation("artifact is not UTF-8") from error
     return files
@@ -370,7 +404,10 @@ def is_dbt_scaffold(root: Path, files: set[str]) -> bool:
     return True
 
 
-def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: bool, sdk_agent=False):
+def submission_artifact(
+    workspace: Path, baseline: dict, *, swe: bool, duckdb: bool, sdk_agent=False,
+    reader_image: str | None = None,
+):
     snapshot = public_snapshot(workspace)
     if "elt/main.tf" in baseline:
         # Check against the captured artifact below. Avoid a second read of a
@@ -423,7 +460,7 @@ def submission_artifact(workspace: Path, baseline: dict, *, swe: bool, duckdb: b
                            {root.name for root in scaffolds | {candidate}})
     if {path: digest for path, digest in snapshot.items() if path not in allowed} != baseline:
         raise SubmissionViolation("public input changed")
-    files = collect_artifact(workspace, project)
+    files = collect_artifact(workspace, project, reader_image=reader_image if duckdb else None)
     if "elt/main.tf" in baseline:
         length, expected = baseline["elt/main.tf"].split(":")
         current = files.get("elt/main.tf", "").lstrip().encode()[:int(length)]
@@ -631,6 +668,7 @@ class AgentSession:
             self.workspace, self.snapshot,
             swe=self.config.agent == "swe", duckdb=self.task.destination == "duckdb",
             sdk_agent=self.config.agent in DUCKDB_ARTIFACT_AGENTS,
+            reader_image=agent_image(self.config, "duckdb") if self.task.destination == "duckdb" else None,
         )
 
     def duckdb_replay_receipt(self) -> dict:
